@@ -88,6 +88,22 @@ pub fn perft(pos: &mut Position, depth: Depth) -> u64 {
     perft_internal::<true>(pos, depth)
 }
 
+/// Count perft leaves without printing the root move breakdown.
+///
+/// Like [`perft`], counts the legal root moves at depth 1 or less and panics
+/// if the depth reaches the position's history limit.
+pub fn perft_count(pos: &mut Position, depth: Depth) -> u64 {
+    assert!(
+        depth < MAX_HIST as Depth,
+        "perft depth must be below {MAX_HIST}"
+    );
+    if depth <= 1 {
+        generate(pos, GenType::All).len() as u64
+    } else {
+        perft_internal::<false>(pos, depth)
+    }
+}
+
 /// Convenience function that takes a FEN string and runs perft.
 /// Returns the total number of leaf nodes, or a `PositionSetError` if the
 /// FEN string could not be parsed (mirrors the C++

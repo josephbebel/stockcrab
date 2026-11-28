@@ -50,8 +50,17 @@ nix = { version = "0.31", features = ["fs", "poll", "sched", "socket", "uio", "u
 windows-sys = { version = "0.59", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1.4.0"
 tempfile = "3.27"
+
+[[bench]]
+name = "perft"
+harness = false
+
+[[bench]]
+name = "analyzer_startup"
+harness = false
 
 [profile.release]
 lto = "fat"           # Full LTO for maximum optimization

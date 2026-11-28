@@ -38,6 +38,22 @@ x86_64-pc-windows-gnu`.
 * Measure performance changes with repeated, interleaved runs of both binaries on an otherwise
   idle machine; a single run is noise.
 
+## Focused benchmarks
+
+```bash
+cargo bench --bench perft
+scripts/fetch-net.sh
+cargo bench --bench analyzer_startup
+```
+
+Perft measures move generation and make/unmake without timing FEN parsing or printing
+root moves. Analyzer startup measures loading, worker and hash setup, and teardown with
+a warm file cache. Set `STOCKCRAB_BENCH_NET` to use a different NNUE file.
+
+Save a Criterion baseline by adding `-- --save-baseline before` to either command and
+compare a later build with `-- --baseline before`. Keep CPU flags, the machine, and the
+NNUE file the same. Use the engine's `bench` command to compare whole-search throughput.
+
 ## Parity testing
 
 Build the C++ reference at the commit pinned in `config/upstream.env`, with the same network in
