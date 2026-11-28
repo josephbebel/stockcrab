@@ -13,9 +13,11 @@ Download the artifact for your platform and extract its inner ZIP. The adjacent
 
 Each archive includes a `RUN.txt` with the exact network URL on Stockfish's
 server, its full SHA-256, the bench command, and the expected node count.
-Download the network from that URL and place it next to the executable.
 On Linux or macOS, run `chmod +x stockcrab` if your ZIP extractor leaves
 the executable bit unset.
+Run `./stockcrab fetch-net` (`.\stockcrab.exe fetch-net` in PowerShell) to
+download and verify the network, or download it from the URL in `RUN.txt`
+and place it next to the executable.
 
 Use the CI archives and checksum files as GitHub Release attachments so the
 published binaries are the ones CI smoke-tested. Build from source with

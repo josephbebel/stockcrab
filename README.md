@@ -31,13 +31,25 @@ the `bestmove` line. A UCI chess GUI can use the built executable directly.
 
 ## Install from crates.io
 
-After a crates.io release is published, install the executable with Rust 1.98 or newer:
+With Rust 1.98 or newer and a release that includes the optional `fetch-net`
+feature, install the engine and set up the network with two commands:
 
 ```bash
-cargo install stockcrab
+cargo install stockcrab --features fetch-net
+stockcrab fetch-net
 ```
 
-The NNUE network is distributed separately by Stockfish. Download it from
+From a source checkout, use `cargo install --path . --features fetch-net` instead.
+The command downloads the pinned network from Stockfish, checks its SHA-256,
+and installs it next to the executable. Pass an existing directory as
+`stockcrab fetch-net DIRECTORY` to choose another location. If a file is
+already there, the command verifies it. Move a file with a failed checksum
+aside before retrying.
+
+### Manual network setup
+
+To install with manual network setup, run `cargo install stockcrab`. The NNUE
+network is distributed separately by Stockfish. Download it from
 [Stockfish's server](https://tests.stockfishchess.org/api/nn/nn-684d0e60e71d.nnue)
 (use `curl.exe` in place of `curl` in PowerShell):
 

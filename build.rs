@@ -93,10 +93,16 @@ fn main() {
     let upstream = std::fs::read_to_string("config/upstream.env").expect("upstream configuration");
     let revision = upstream_setting(&upstream, "STOCKFISH_REVISION");
     let network = upstream_setting(&upstream, "STOCKCRAB_NETWORK");
+    let network_sha256 = upstream_setting(&upstream, "STOCKCRAB_NETWORK_SHA256");
     let bench = upstream_setting(&upstream, "BENCH_NODES");
     assert_eq!(revision.len(), 40, "pin the complete upstream commit");
+    assert!(
+        network_sha256.len() == 64 && network_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "pin the full NNUE SHA-256"
+    );
     assert!(bench.parse::<u64>().is_ok_and(|nodes| nodes > 0));
     println!("cargo:rustc-env=STOCKCRAB_DEFAULT_NETWORK={network}");
+    println!("cargo:rustc-env=STOCKCRAB_NETWORK_SHA256={network_sha256}");
     println!("cargo:rustc-env=STOCKCRAB_BENCH_NODES={bench}");
 
     let hash = git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "nogit".to_string());

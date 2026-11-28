@@ -82,7 +82,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cd tests/fixtures/syzygy && sha256sum -c SHA256SUMS
       - name: Build
-        run: cargo build --release ${{ matrix.features }}
+        run: cargo build --release --features fetch-net ${{ matrix.features }}
+      - name: Verify network with the built CLI
+        shell: bash
+        run: ./target/release/stockcrab fetch-net .
       - name: Bench smoke test
         shell: bash
         run: |
@@ -158,7 +161,7 @@ jobs:
           targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --features serde -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Clippy aarch64 (NEON dot-product path)
         run: cargo clippy --lib --bins --features neon-dotprod --target aarch64-unknown-linux-gnu -- -D warnings
       - name: Type-check every supported target

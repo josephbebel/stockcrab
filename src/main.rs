@@ -20,6 +20,10 @@ use std::io::{self, Write};
 use stockcrab::misc::{build_performance_warning, engine_info};
 use stockcrab::{bitboard, movegen, tune, uci};
 
+#[cfg(feature = "fetch-net")]
+#[path = "cli/fetch_net.rs"]
+mod fetch_net;
+
 /// Restore the default SIGPIPE disposition, which the Rust runtime replaces with
 /// SIG_IGN before `main`. With SIG_IGN a GUI that closes our stdout turns the next
 /// `println!` into a "failed printing to stdout: Broken pipe" panic, which under
@@ -61,6 +65,19 @@ fn restore_default_sigpipe() {}
 
 fn main() {
     restore_default_sigpipe();
+
+    // Handle setup before starting the engine or requiring Unicode UCI arguments.
+    let mut setup_args = env::args_os().skip(1);
+    if setup_args.next().is_some_and(|arg| arg == "fetch-net") {
+        #[cfg(feature = "fetch-net")]
+        match fetch_net::run(setup_args) {
+            Ok(()) => return,
+            Err(error) => eprintln!("fetch-net: {error}"),
+        }
+        #[cfg(not(feature = "fetch-net"))]
+        eprintln!("fetch-net requires a Stockcrab build with --features fetch-net");
+        std::process::exit(1);
+    }
 
     let args: Vec<String> = env::args().collect();
 
