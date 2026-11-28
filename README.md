@@ -146,6 +146,13 @@ The library API is not stable; the crate is meant to be used as an engine binary
 Stockfish, tablebase files are memory-mapped and must not be modified while the engine runs,
 and engines of the same user share one copy of the network weights in memory.
 
+Library users can enable the optional `serde` feature to serialize and deserialize search
+updates (`engine::InfoShort`, `InfoFull`, and `InfoIteration`) and `score::Score`.
+Enable it on the Stockcrab dependency entry with `features = ["serde"]`. For example,
+`serde_json::to_writer` can write an analysis update to a log. The serialized format can
+change with the library API. Use `Position::fen()` for a board snapshot and keep the variant
+and move history separately if you need to replay the game.
+
 ## License
 
 Stockcrab is free software under the [GNU General Public License version 3](LICENSE) or later.

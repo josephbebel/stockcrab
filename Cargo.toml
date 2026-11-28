@@ -27,9 +27,12 @@ bitflags = "2.9.3"
 bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc", "min_const_generics", "zeroable_atomics"] }
 libc = "0.2.175"
 memmap2 = "0.9"
+serde = { version = "1", features = ["derive"], optional = true }
 
 [features]
 default = []
+# Serialize search callback payloads and scores.
+serde = ["dep:serde"]
 # Enables the AArch64 dot-product (SDOT) NNUE kernels on targets whose baseline lacks
 # `dotprod` (e.g. aarch64 Linux on ARMv8.2+ CPUs). Apple Silicon targets have it already,
 # and the feature has no effect on other architectures.

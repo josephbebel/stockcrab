@@ -29,6 +29,7 @@ use crate::uci::UciEngine;
 
 /// Represents a checkmate score with the number of plies to mate
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Mate {
     /// Plies to mate; positive if the side to move mates, negative if it is being mated.
     pub plies: i32,
@@ -36,6 +37,7 @@ pub struct Mate {
 
 /// Represents a tablebase score with plies to the position and win/loss
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tablebase {
     /// Distance to the TB result in plies, signed like `win` (negative for a loss).
     pub plies: i32,
@@ -45,6 +47,7 @@ pub struct Tablebase {
 
 /// Represents a regular internal score in centipawns
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InternalUnits {
     /// Centipawns, already converted from internal `Value` via `UciEngine::to_cp`.
     pub value: i32,
@@ -59,6 +62,7 @@ pub struct InternalUnits {
 /// - Tablebase: tablebase win/loss in N plies
 /// - InternalUnits: regular score in centipawns
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Score {
     /// Forced mate; `plies` is signed.
     Mate(Mate),

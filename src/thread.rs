@@ -850,12 +850,16 @@ pub struct UpdateContext {
 /// Short search info
 /// C++ `Search::InfoShort` (search.h) stores an already converted `Score`,
 /// because the Value -> centipawn conversion is material (i.e. position) dependent.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InfoShort {
     pub depth: i32,
     pub score: crate::score::Score,
 }
 
 /// Full search info
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InfoFull {
     pub depth: i32,
     pub score: crate::score::Score,
@@ -872,6 +876,8 @@ pub struct InfoFull {
 }
 
 /// Iteration info
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InfoIteration {
     pub depth: i32,
     pub currmove: String,

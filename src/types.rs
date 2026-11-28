@@ -50,7 +50,7 @@ const _: () = assert!(MAX_HIST.is_power_of_two() && MAX_HIST > MAX_PLY as usize 
 // ---------------------------------------------------------------------------
 
 /// Side to move or piece colour (C++ `Color`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash)]
 #[repr(u8)]
 pub enum Color {
     White = 0,
@@ -82,7 +82,7 @@ impl Not for Color {
 
 bitflags! {
     /// Castling rights as bit flags (C++ `CastlingRights`).
-    #[derive(Default, PartialEq, Eq, Debug, Copy, Clone)]
+    #[derive(Default, PartialEq, Eq, Debug, Copy, Clone, Hash)]
     pub struct CastlingRights: u8 {
         const NO_CASTLING  = 0;
         const WHITE_OO     = 1 << 0;
@@ -207,7 +207,7 @@ pub const QUEEN_VALUE: Value = 2_538;
 // ---------------------------------------------------------------------------
 
 /// Piece kind without colour (C++ `PieceType`); `NoPieceType` (0) also indexes "all pieces".
-#[derive(Copy, Clone, Eq, PartialEq, Debug, PartialOrd)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash, PartialOrd)]
 #[repr(u8)]
 pub enum PieceType {
     NoPieceType = 0,
@@ -257,7 +257,7 @@ impl PieceType {
 }
 /// Coloured piece (C++ `Piece`): white pieces are 1-6, black pieces 9-14.
 #[allow(non_camel_case_types)] // W_Pawn.. mirror the C++ Piece enumerators
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash)]
 #[repr(u8)]
 pub enum Piece {
     NoPiece = 0,
@@ -490,7 +490,7 @@ pub const SOUTH_WEST: Direction = SOUTH + WEST;
 pub const NORTH_WEST: Direction = NORTH + WEST;
 
 /// Board file A-H (C++ `File`).
-#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Debug, Hash)]
 #[repr(u8)]
 pub enum File {
     A,
@@ -505,7 +505,7 @@ pub enum File {
 pub const FILE_NB: usize = 8;
 
 /// Board rank 1-8 (C++ `Rank`).
-#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Debug, Hash)]
 #[repr(u8)]
 pub enum Rank {
     R1,
@@ -1046,7 +1046,7 @@ pub const fn make_key(seed: u64) -> Key {
 pub struct Move(pub u16);
 
 /// Special move kind stored in bits 14-15 of a [`Move`] (C++ `MoveType`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash)]
 #[repr(u16)]
 pub enum MoveType {
     Normal = 0,

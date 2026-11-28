@@ -5129,6 +5129,15 @@ fn char_to_piece(ch: char) -> Option<Piece> {
         .map(|pos| Piece::from(pos as u8))
 }
 
+impl fmt::Debug for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Position")
+            .field("fen", &self.fen())
+            .field("chess960", &self.is_chess960())
+            .finish_non_exhaustive()
+    }
+}
+
 // Display implementation for Position - mirrors C++ operator<<
 /// Returns an ASCII representation of the position
 impl fmt::Display for Position {
