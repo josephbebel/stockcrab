@@ -925,8 +925,27 @@ impl Network {
     /// `info string`, so printing here would put a bare, non-UCI line on stdout
     /// that a GUI cannot parse.
     pub fn verify(&self, evalfile_path: String, f: &dyn Fn(&str)) {
+        if let Err(error) = self.try_verify(&evalfile_path, f) {
+            f(&format!(
+                "{error}\nERROR: The engine will be terminated now.\n"
+            ));
+            std::process::exit(1);
+        }
+    }
+
+    pub(crate) fn is_loaded_for(&self, name: &str) -> bool {
+        self.eval_file.current
+            == if name.is_empty() {
+                &self.eval_file.default_name
+            } else {
+                name
+            }
+    }
+
+    /// Verify the requested network without terminating the process.
+    pub fn try_verify(&self, evalfile_path: &str, f: &dyn Fn(&str)) -> io::Result<()> {
         let path = if evalfile_path.is_empty() {
-            self.eval_file.default_name.clone()
+            self.eval_file.default_name.as_str()
         } else {
             evalfile_path
         };
@@ -936,12 +955,10 @@ impl Network {
                 "ERROR: Network evaluation parameters compatible with the engine must be available.\n\
                  ERROR: The network file {path} was not loaded successfully.\n\
                  ERROR: The UCI option EvalFile might need to specify the full path, including the directory name, to the network file.\n\
-                 ERROR: The default net can be downloaded from: https://tests.stockfishchess.org/api/nn/{}\n\
-                 ERROR: The engine will be terminated now.\n",
+                 ERROR: The default net can be downloaded from: https://tests.stockfishchess.org/api/nn/{}",
                 self.eval_file.default_name
             );
-            f(&msg);
-            std::process::exit(1);
+            return Err(io::Error::new(io::ErrorKind::NotFound, msg));
         }
 
         // C++ prints `sizeof(featureTransformer) + sizeof(NetworkArchitecture) *
@@ -964,6 +981,7 @@ impl Network {
             NetworkArchitecture::FC_0_OUTPUTS,
             NetworkArchitecture::FC_1_OUTPUTS,
         ));
+        Ok(())
     }
 
     /// Get the feature transformer (used by the accumulator caches and benchmarks).

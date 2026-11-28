@@ -5,9 +5,59 @@ use std::path::Path;
 use std::time::Duration;
 
 use stockcrab::analysis::{AnalysisError, Analyzer, Score, SearchLimit};
+use stockcrab::engine::Engine;
 use stockcrab::evaluate::EVAL_FILE_DEFAULT_NAME;
 use stockcrab::position::Position;
+use stockcrab::search::LimitsType;
 use stockcrab::uci::START_FEN;
+
+#[test]
+fn failed_engine_options_leave_the_engine_searchable() {
+    if common::skip_without_network("failed_engine_options_leave_the_engine_searchable") {
+        return;
+    }
+    let mut engine = Engine::try_new(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.nnue");
+    let warnings = engine.set_option(&format!("name EvalFile value {}", missing.display()));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        engine.get_options().get_option("EvalFile").value(),
+        EVAL_FILE_DEFAULT_NAME
+    );
+    assert!(engine.try_load_network(missing.to_str().unwrap()).is_err());
+    assert_eq!(
+        engine
+            .try_go(LimitsType {
+                perft: 1,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let before = engine.get_numa_config_as_string();
+        let warnings = engine.set_option("name NumaPolicy value 1048576");
+        assert!(!warnings.is_empty());
+        assert_eq!(
+            engine.get_options().get_option("NumaPolicy").value(),
+            "auto"
+        );
+        assert_eq!(engine.get_numa_config_as_string(), before);
+    }
+
+    engine
+        .try_go(LimitsType {
+            depth: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    engine.wait_for_search_finished();
+    assert!(engine.nodes_searched() > 0);
+}
 
 #[test]
 fn explicit_network_errors_are_returned_to_the_caller() {

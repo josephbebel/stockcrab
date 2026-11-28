@@ -387,16 +387,20 @@ impl TranspositionTable {
     /// are always in bounds (`cluster_count >= 1` and `table_ptr` non-null is an invariant of
     /// the struct) without any check on the hot path.
     pub fn new() -> Self {
+        Self::try_new().expect("failed to allocate the placeholder transposition table")
+    }
+
+    pub fn try_new() -> std::io::Result<Self> {
         let allocator = LargePageAllocator::allocate_zeroed(mem::size_of::<Cluster>())
-            .expect("Failed to allocate the placeholder transposition table cluster");
-        Self {
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        Ok(Self {
             cluster_count: 1,
             table_ptr: allocator.as_ptr() as *mut Cluster,
             table: Some(allocator),
             generation8: AtomicU8::new(0),
             dirty: AtomicBool::new(false),
             layout: TTLayout::default(),
-        }
+        })
     }
 
     /// Sets the size of the transposition table, measured in megabytes.
@@ -405,8 +409,20 @@ impl TranspositionTable {
     /// Transposition table consists of clusters and each cluster consists
     /// of ClusterSize number of TTEntry.
     pub fn resize(&mut self, mb_size: usize, threads: &impl ThreadPool) {
+        self.try_resize(mb_size, threads)
+            .expect("failed to resize the transposition table");
+    }
+
+    /// Resize the table, preserving the previous allocation on an allocation error.
+    pub fn try_resize(&mut self, mb_size: usize, threads: &impl ThreadPool) -> std::io::Result<()> {
         // At least one cluster, so the table is never empty (see `new`).
-        let cluster_count = mb_size.saturating_mul(1024 * 1024) / core::mem::size_of::<Cluster>();
+        let bytes = mb_size.checked_mul(1024 * 1024).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hash size overflows bytes",
+            )
+        })?;
+        let cluster_count = bytes / core::mem::size_of::<Cluster>();
         let cluster_count = cluster_count.max(1);
         let size_bytes = cluster_count.saturating_mul(core::mem::size_of::<Cluster>());
 
@@ -432,30 +448,27 @@ impl TranspositionTable {
         };
         if self.table.is_some() && !self.dirty.load(Ordering::Relaxed) && self.layout == layout {
             self.generation8.store(0, Ordering::Relaxed);
-            return;
+            return Ok(());
         }
 
-        // Free the existing table first (as C++ does) so peak memory is not doubled. The struct
-        // is only observable again after this function returns (it exits the process on failure).
-        self.table = None;
-        match LargePageAllocator::allocate_with_hint(size_bytes, huge_page_hint) {
-            Some(allocator) => {
-                self.cluster_count = cluster_count;
-                self.table_ptr = allocator.as_ptr() as *mut Cluster;
-                self.table = Some(allocator);
-                self.layout = layout;
-            }
-            None => {
-                // Match C++ error handling: print error and exit
-                eprintln!("Failed to allocate {}MB for transposition table.", mb_size);
-                std::process::exit(1);
-            }
-        }
+        let allocator = LargePageAllocator::allocate_with_hint(size_bytes, huge_page_hint)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    format!("failed to allocate {mb_size} MiB for the transposition table"),
+                )
+            })?;
+        self.cluster_count = cluster_count;
+        self.table_ptr = allocator.as_ptr() as *mut Cluster;
+        // Drop the old table before faulting in the replacement.
+        self.table = Some(allocator);
+        self.layout = layout;
 
         // The pages are fresh (zero) but still untouched: wipe them in `clear` so that the
         // pool threads fault them in, as C++ does.
         *self.dirty.get_mut() = true;
         self.clear(threads);
+        Ok(())
     }
 
     /// Initializes the entire transposition table to zero, in a multi-threaded way.

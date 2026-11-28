@@ -21,7 +21,43 @@ use std::time::{Duration, Instant};
 
 use stockcrab::bitboard::*;
 use stockcrab::position::Position;
-use stockcrab::types::{Color, PieceType, Square};
+use stockcrab::types::{CastlingRights, Color, PieceType, Square};
+
+#[test]
+fn checked_queries_report_absence() {
+    let mut bb = 0;
+    assert_eq!(try_lsb(bb), None);
+    assert_eq!(try_msb(bb), None);
+    assert_eq!(try_pop_lsb(&mut bb), None);
+    bb = 3;
+    assert_eq!(try_msb(bb), Some(Square::SQ_B1));
+    assert_eq!(try_pop_lsb(&mut bb), Some(Square::SQ_A1));
+    assert_eq!(bb, 2);
+
+    let mut pos = Position::default();
+    assert_eq!(
+        pos.try_castling_rook_square(CastlingRights::WHITE_OO),
+        Some(Square::SQ_H1)
+    );
+    assert_eq!(
+        pos.try_castling_rook_square(CastlingRights::ANY_CASTLING),
+        None
+    );
+    for invalid in ["", "QvK", "K", "KvK☃", "KPPPPPPPvK"] {
+        assert!(pos.set_code(invalid, Color::White).is_err());
+        assert_eq!(pos.fen(), stockcrab::uci::START_FEN);
+    }
+    pos.set_code("KQvK", Color::White).unwrap();
+    assert_eq!(pos.try_castling_rook_square(CastlingRights::WHITE_OO), None);
+
+    pos.set_fen("4k3/8/8/8/8/8/8/4K2R w K - 0 1", false)
+        .unwrap();
+    assert!(pos.do_move_owned(stockcrab::types::Move::from_to(
+        Square::SQ_E1,
+        Square::SQ_E2
+    )));
+    assert_eq!(pos.try_castling_rook_square(CastlingRights::WHITE_OO), None);
+}
 
 #[test]
 fn empty_scans_fail_safely() {

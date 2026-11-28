@@ -19,8 +19,8 @@
 //! This module provides the main UCI chess engine interface, managing thread pools,
 //! position state, transposition tables, and neural network evaluations.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::{io, path::PathBuf};
 
 use crate::evaluate::{self, EVAL_FILE_DEFAULT_NAME};
 use crate::history::SharedHistories;
@@ -131,6 +131,12 @@ impl<T> LazyNumaReplicated<T> {
         replicas.clear();
     }
 
+    fn replace(&self, value: T) {
+        let mut replicas = self.replicas.lock().unwrap();
+        *self.data.lock().unwrap() = Arc::new(value);
+        replicas.clear();
+    }
+
     pub(crate) fn get(&self, token: crate::thread::NumaReplicatedAccessToken) -> Arc<T>
     where
         T: NumaReplicable,
@@ -224,14 +230,19 @@ impl Drop for Engine {
 impl Engine {
     /// Create a new engine instance
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::try_new(path).expect("failed to start engine")
+    }
+
+    /// Start the engine, returning worker or hash setup errors to the caller.
+    pub fn try_new(path: Option<PathBuf>) -> io::Result<Self> {
         Self::with_network(path, None)
     }
 
-    pub(crate) fn with_analysis_network(network: Network) -> Self {
+    pub(crate) fn with_analysis_network(network: Network) -> io::Result<Self> {
         Self::with_network(None, Some(network))
     }
 
-    fn with_network(path: Option<PathBuf>, analysis_network: Option<Network>) -> Self {
+    fn with_network(path: Option<PathBuf>, analysis_network: Option<Network>) -> io::Result<Self> {
         // Initialize bitboard tables, movegen tables, and position module
         crate::bitboard_fast::init();
         crate::movegen::init();
@@ -250,7 +261,7 @@ impl Engine {
 
         // Create Arc-wrapped components
         let options = Arc::new(RwLock::new(OptionsMap::new()));
-        let tt = Arc::new(RwLock::new(TranspositionTable::new()));
+        let tt = Arc::new(RwLock::new(TranspositionTable::try_new()?));
         let thread_pool_data = Arc::new(RwLock::new(ThreadPool::new()));
         let mut search_control = SearchControl::new();
         if analysis_network.is_some() {
@@ -313,9 +324,9 @@ impl Engine {
             .ensure_network_replicated();
 
         // Resize threads to initialize the thread pool properly
-        engine.resize_threads();
+        engine.try_resize_threads()?;
 
-        engine
+        Ok(engine)
     }
 
     /// Initialize UCI options
@@ -457,27 +468,29 @@ impl Engine {
     /// Returns informational records for the caller to emit.
     pub fn set_option(&mut self, line: &str) -> Vec<String> {
         self.wait_for_search_finished();
-        let accepted = self.options.write().unwrap().setoption(line);
-        let Some(name) = accepted else {
+        let accepted = self.options.write().unwrap().setoption_with_previous(line);
+        let Some((name, previous)) = accepted else {
             return Vec::new();
         };
-        match name.to_ascii_lowercase().as_str() {
+        let result = match name.to_ascii_lowercase().as_str() {
             "hash" => {
                 let mb = self.options.read().unwrap().get_int("Hash", 16) as usize;
-                self.set_tt_size(mb);
+                self.try_set_tt_size(mb).map(|()| Vec::new())
             }
-            "threads" => {
-                self.resize_threads();
-                return vec![self.thread_allocation_information_as_string()];
+            "threads" => self
+                .try_resize_threads()
+                .map(|()| vec![self.thread_allocation_information_as_string()]),
+            "clear hash" => {
+                self.search_clear();
+                Ok(Vec::new())
             }
-            "clear hash" => self.search_clear(),
             "evalfile" => {
                 let file = self
                     .options
                     .read()
                     .unwrap()
                     .get_string("EvalFile", EVAL_FILE_DEFAULT_NAME);
-                self.load_network(&file);
+                self.try_load_network(&file).map(|()| Vec::new())
             }
             "numapolicy" => {
                 let value = self
@@ -485,19 +498,34 @@ impl Engine {
                     .read()
                     .unwrap()
                     .get_string("NumaPolicy", "auto");
-                if self.set_numa_config_from_option(&value) {
-                    return vec![
+                self.try_set_numa_config_from_option(&value).map(|()| {
+                    vec![
                         self.numa_config_information_as_string(),
                         self.thread_allocation_information_as_string(),
-                    ];
-                }
-                return vec![format!(
-                    "NumaPolicy: invalid value '{value}', keeping previous config."
-                )];
+                    ]
+                })
             }
-            _ => {}
+            _ => Ok(Vec::new()),
+        };
+        match result {
+            Ok(messages) => messages,
+            Err(error) => {
+                self.update_option_value(&name, &previous);
+                if name.eq_ignore_ascii_case("NumaPolicy") {
+                    vec![format!("{name}: {error}, keeping previous config.")]
+                } else {
+                    vec![format!("{name}: {error}. Keeping previous setting.")]
+                }
+            }
         }
-        Vec::new()
+    }
+
+    fn update_option_value(&self, name: &str, value: &str) {
+        let mut options = self.options.write().unwrap();
+        let option = options.get_mut(name).unwrap();
+        if option.value() != value {
+            option.set(value);
+        }
     }
 
     /// Run perft (performance test)
@@ -531,6 +559,23 @@ impl Engine {
         assert_eq!(limits.perft, 0);
         self.verify_network();
         self.start_search(limits);
+    }
+
+    /// Start a search and return network or limit errors to the caller.
+    pub fn try_go(&mut self, limits: LimitsType) -> io::Result<()> {
+        if limits.perft != 0
+            || !(0..crate::types::MAX_PLY).contains(&limits.depth)
+            || limits.movetime < 0
+            || limits.mate < 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid search limits",
+            ));
+        }
+        self.try_verify_network()?;
+        self.start_search(limits);
+        Ok(())
     }
 
     fn start_search(&mut self, limits: LimitsType) {
@@ -620,6 +665,11 @@ impl Engine {
     /// Returns `false` for an unrecognised custom config so the caller can keep the
     /// previous config and report an error.
     pub fn set_numa_config_from_option(&mut self, option: &str) -> bool {
+        self.try_set_numa_config_from_option(option).is_ok()
+    }
+
+    /// Parse and apply an affinity configuration, preserving the previous pool on failure.
+    pub fn try_set_numa_config_from_option(&mut self, option: &str) -> io::Result<()> {
         // `from_system` applies C++'s default `BundledL3Policy{32}` (L3 domains grouped up to 32 CPUs).
         let config = match option {
             "auto" | "system" => NumaConfig::from_system(true),
@@ -629,21 +679,42 @@ impl Engine {
             // A failed parse returns false and leaves the previous config untouched.
             _ => match NumaConfig::from_string(option) {
                 Some(parsed) => parsed,
-                None => return false,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid value '{option}'"),
+                    ));
+                }
             },
         };
 
+        let previous = {
+            let mut options = self.options.write().unwrap();
+            let policy = options.get_mut("NumaPolicy").unwrap();
+            let previous = policy.value().to_owned();
+            policy.set(option);
+            previous
+        };
+        if let Err(error) = self.try_resize_threads_with(&config) {
+            self.update_option_value("NumaPolicy", &previous);
+            return Err(error);
+        }
         self.numa_context.set_numa_config(config);
-        self.resize_threads();
-        self.thread_pool_data
-            .read()
-            .unwrap()
-            .ensure_network_replicated();
-        true
+        Ok(())
     }
 
     /// Resize thread pool
     pub fn resize_threads(&mut self) {
+        self.try_resize_threads()
+            .expect("failed to resize search workers");
+    }
+
+    pub fn try_resize_threads(&mut self) -> io::Result<()> {
+        let config = self.numa_context.get_numa_config().clone();
+        self.try_resize_threads_with(&config)
+    }
+
+    fn try_resize_threads_with(&mut self, config: &NumaConfig) -> io::Result<()> {
         // Wait for any ongoing search to finish
         self.wait_for_search_finished();
 
@@ -665,31 +736,34 @@ impl Engine {
         );
 
         // Use the NUMA configuration stored in the context (set by `NumaPolicy`)
-        let numa_config = Arc::new(self.numa_context.get_numa_config().clone());
+        let numa_config = Arc::new(config.clone());
 
-        // Initialize thread pool
-        self.thread_pool_data.write().unwrap().set(
-            numa_config,
-            shared_state,
-            Arc::clone(&self.update_context),
-        );
+        // Stage idle workers and the hash layout before replacing the live pool.
+        let mut replacement = ThreadPool::new();
+        replacement.try_set(numa_config, shared_state, Arc::clone(&self.update_context))?;
 
         // Reallocate hash with new thread pool size
         let hash_mb = self.options.read().unwrap().get_int("Hash", 16) as usize;
-        self.set_tt_size(hash_mb);
-        self.thread_pool_data
-            .read()
-            .unwrap()
-            .ensure_network_replicated();
+        self.tt.write().unwrap().try_resize(hash_mb, &replacement)?;
+        replacement.ensure_network_replicated();
+        let mut pool = self.thread_pool_data.write().unwrap();
+        pool.shutdown();
+        *pool = replacement;
+        Ok(())
     }
 
     /// Set transposition table size
     pub fn set_tt_size(&mut self, mb: usize) {
+        self.try_set_tt_size(mb)
+            .expect("failed to resize transposition table");
+    }
+
+    pub fn try_set_tt_size(&mut self, mb: usize) -> io::Result<()> {
         self.wait_for_search_finished();
         self.tt
             .write()
             .unwrap()
-            .resize(mb, &*self.thread_pool_data.read().unwrap());
+            .try_resize(mb, &*self.thread_pool_data.read().unwrap())
     }
 
     /// Current transposition table size in clusters.
@@ -769,6 +843,18 @@ impl Engine {
     /// The network is verified against the current `EvalFile` and the path
     /// currently held by the `EvalFile` UCI option.
     pub fn verify_network(&self) {
+        if let Err(error) = self.try_verify_network() {
+            if let Some(ref verify_fn) = self.on_verify_network {
+                verify_fn(&format!(
+                    "{error}\nERROR: The engine will be terminated now.\n"
+                ));
+            }
+            std::process::exit(1);
+        }
+    }
+
+    /// Verify the active network and return an error if it is unavailable.
+    pub fn try_verify_network(&self) -> io::Result<()> {
         let file = self
             .options
             .read()
@@ -779,9 +865,9 @@ impl Engine {
         // "Network verified" message.
         let network = self.network.lock().unwrap();
         match self.on_verify_network {
-            Some(ref verify_fn) => network.verify(file, &|s: &str| verify_fn(s)),
-            None => network.verify(file, &|_: &str| {}),
-        }
+            Some(ref verify_fn) => network.try_verify(&file, &|s: &str| verify_fn(s)),
+            None => network.try_verify(&file, &|_: &str| {}),
+        }?;
         drop(network);
 
         let replicas: Vec<_> = self
@@ -807,6 +893,7 @@ impl Engine {
                 verify_fn(&message);
             }
         }
+        Ok(())
     }
 
     /// Build and load the default network.
@@ -858,24 +945,31 @@ impl Engine {
 
     /// Load the network from `file`.
     pub fn load_network(&mut self, file: &str) {
-        self.wait_for_search_finished();
+        if let Err(error) = self.try_load_network(file) {
+            eprintln!(
+                "Warning: Failed to load NNUE network '{file}': {error}. Keeping the active network."
+            );
+        }
+    }
 
-        let path = file.to_string();
-        let binary_directory = self.binary_directory.clone();
-        self.network.modify_and_replicate(|network| {
-            if let Err(e) = network.load(&binary_directory, path.clone()) {
-                eprintln!(
-                    "Warning: Failed to load NNUE network '{}': {}. Keeping the active network.",
-                    path, e
-                );
-            }
-        });
+    /// Load a replacement network. An error preserves the current weights and option.
+    pub fn try_load_network(&mut self, file: &str) -> io::Result<()> {
+        self.wait_for_search_finished();
+        let file = if file == "<empty>" { "" } else { file };
+
+        if !self.network.lock().unwrap().is_loaded_for(file) {
+            let mut network = Network::new();
+            network.load(&self.binary_directory, file.to_string())?;
+            self.network.replace(network);
+        }
+        self.update_option_value("EvalFile", file);
 
         self.thread_pool_data.write().unwrap().clear();
         self.thread_pool_data
             .read()
             .unwrap()
             .ensure_network_replicated();
+        Ok(())
     }
 
     /// Save the network. C++ takes `std::optional<std::filesystem::path>`.

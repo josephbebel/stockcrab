@@ -21,6 +21,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
+use std::io;
 use std::thread::{Builder, JoinHandle};
 use std::{sync::Arc, sync::Condvar, sync::Mutex, sync::RwLock};
 
@@ -41,7 +42,7 @@ use crate::ucioption::OptionsMap;
 const THREAD_STACK_SIZE: usize = 8 * 1024 * 1024; // 8MB
 
 /// Create a native thread with proper stack size
-fn create_native_thread<F, T>(name: &str, f: F) -> JoinHandle<T>
+fn create_native_thread<F, T>(name: &str, f: F) -> io::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -50,7 +51,7 @@ where
         .name(name.to_owned())
         .stack_size(THREAD_STACK_SIZE)
         .spawn(f)
-        .unwrap_or_else(|e| panic!("Failed to create thread {}: {}", name, e))
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to create {name}: {e}")))
 }
 
 /// Optional thread to NUMA node binder
@@ -80,11 +81,11 @@ impl OptionalThreadToNumaNodeBinder {
         }
     }
 
-    pub fn bind(&self) -> NumaReplicatedAccessToken {
+    pub fn bind(&self) -> io::Result<NumaReplicatedAccessToken> {
         if let Some(ref config) = self.numa_config {
             config.bind_current_thread_to_numa_node(self.numa_id)
         } else {
-            NumaReplicatedAccessToken::new(self.numa_id)
+            Ok(NumaReplicatedAccessToken::new(self.numa_id))
         }
     }
 }
@@ -488,38 +489,42 @@ impl NumaConfig {
         distribution
     }
 
-    pub fn execute_on_numa_node<F>(&self, numa_id: NumaIndex, f: F)
+    pub fn execute_on_numa_node<F, T>(&self, numa_id: NumaIndex, f: F) -> io::Result<T>
     where
-        F: FnOnce() + Send,
+        F: FnOnce() -> T + Send,
+        T: Send,
     {
         // The caller's affinity must remain intact, including during unwinding.
         // Allocations inherit the target affinity in a temporary scoped thread.
         #[cfg(target_os = "linux")]
-        std::thread::scope(|scope| {
-            let job = scope.spawn(|| {
-                self.bind_current_thread_to_numa_node(numa_id);
-                f();
-            });
-            if let Err(panic) = job.join() {
-                std::panic::resume_unwind(panic);
-            }
-        });
+        {
+            std::thread::scope(|scope| {
+                let job = Builder::new().spawn_scoped(scope, || {
+                    self.bind_current_thread_to_numa_node(numa_id)?;
+                    Ok(f())
+                })?;
+                match job.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            })
+        }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = numa_id;
-            f();
+            self.bind_current_thread_to_numa_node(numa_id)?;
+            Ok(f())
         }
     }
 
     pub fn bind_current_thread_to_numa_node(
         &self,
         numa_id: NumaIndex,
-    ) -> NumaReplicatedAccessToken {
-        // Platform-specific thread binding. Like C++ `bind_current_thread_to_numa_node`, a request
-        // that cannot be honoured (no such node, or the kernel rejects the mask, e.g. because none
-        // of the CPUs exists) terminates the process with exit code 1 and no message.
+    ) -> io::Result<NumaReplicatedAccessToken> {
         if numa_id >= self.nodes.len() || self.nodes[numa_id].is_empty() {
-            std::process::exit(1);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid NUMA node {numa_id}"),
+            ));
         }
 
         #[cfg(target_os = "linux")]
@@ -531,11 +536,23 @@ impl NumaConfig {
             // `CpuSet` is a fixed `cpu_set_t`.
             const BITS: usize = libc::c_ulong::BITS as usize;
             let highest = self.nodes[numa_id].iter().copied().max().unwrap_or(0);
+            // Keep the dynamic mask for systems beyond cpu_set_t's 1024 CPUs, but
+            // reject implausible CPU indices before allocating and touching the mask.
+            if highest >= 1024 {
+                let kernel_max =
+                    crate::misc::read_file_to_string("/sys/devices/system/cpu/kernel_max")
+                        .and_then(|text| text.trim().parse::<usize>().ok())
+                        .unwrap_or((1 << 20) - 1);
+                if highest > kernel_max {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("CPU {highest} exceeds the kernel's CPU limit ({kernel_max})"),
+                    ));
+                }
+            }
             let words = highest / BITS + 1;
             let mut mask: Vec<libc::c_ulong> = Vec::new();
-            if mask.try_reserve_exact(words).is_err() {
-                std::process::exit(1);
-            }
+            mask.try_reserve_exact(words).map_err(io::Error::other)?;
             mask.resize(words, 0);
             for &cpu in &self.nodes[numa_id] {
                 mask[cpu / BITS] |= 1 << (cpu % BITS);
@@ -546,7 +563,11 @@ impl NumaConfig {
                 libc::sched_setaffinity(0, words * size_of::<libc::c_ulong>(), mask.as_ptr().cast())
             };
             if status != 0 {
-                std::process::exit(1);
+                let e = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot bind to NUMA node {numa_id}: {e}"),
+                ));
             }
             // Defensive reschedule, as in C++ (not performance critical). On Unix
             // `yield_now` is `sched_yield`.
@@ -561,7 +582,7 @@ impl NumaConfig {
             // Windows; threads run unbound.
         }
 
-        NumaReplicatedAccessToken::new(numa_id)
+        Ok(NumaReplicatedAccessToken::new(numa_id))
     }
 }
 
@@ -1378,6 +1399,15 @@ impl Thread {
         id: usize,
         binder: OptionalThreadToNumaNodeBinder,
     ) -> Arc<Self> {
+        Self::try_new(shared_state, manager, id, binder).expect("failed to start search worker")
+    }
+
+    pub fn try_new(
+        shared_state: SharedState,
+        manager: Option<Box<SearchManager>>,
+        id: usize,
+        binder: OptionalThreadToNumaNodeBinder,
+    ) -> io::Result<Arc<Self>> {
         let total = shared_state
             .options
             .read()
@@ -1394,7 +1424,7 @@ impl Thread {
         binder: OptionalThreadToNumaNodeBinder,
         numa_thread_idx: usize,
         numa_total: usize,
-    ) -> Arc<Self> {
+    ) -> io::Result<Arc<Self>> {
         let ponder = manager.as_ref().map(|m| Arc::clone(&m.ponder));
         let state = Arc::new(Mutex::new(ThreadState {
             searching: true, // Cleared by idle_loop once the thread is ready (as C++ Thread::Thread)
@@ -1414,9 +1444,15 @@ impl Thread {
         let search_control = Arc::clone(&shared_state.search_control);
 
         let thread_name = format!("Worker-{}", id);
+        let (ready, startup) = std::sync::mpsc::channel();
         let handle = create_native_thread(&thread_name, move || {
-            // Bind to NUMA node and create worker immediately
-            let numa_token = binder.bind();
+            let numa_token = match binder.bind() {
+                Ok(token) => token,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
             let worker_instance =
                 // Histories and clear ranges use indices local to this NUMA group.
                 Box::new(Worker::new(
@@ -1430,10 +1466,24 @@ impl Thread {
             let mut worker_instance = worker_instance;
             worker_instance.counters = counters_clone;
             *worker_clone.lock().unwrap() = Some(worker_instance);
+            let _ = ready.send(Ok(()));
+            drop(ready);
 
             // Run idle loop
             Self::idle_loop(state_clone, cv_clone, search_control);
-        });
+        })?;
+
+        match startup.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                return Err(error);
+            }
+            Err(_) => match handle.join() {
+                Ok(()) => return Err(io::Error::other("search worker exited during startup")),
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+        }
 
         let thread = Arc::new(Self {
             counters,
@@ -1448,12 +1498,7 @@ impl Thread {
         // Wait for thread to be ready
         thread.wait_for_search_finished();
 
-        // The worker is created on the thread itself; this empty job is a barrier that
-        // ensures creation finished before `new()` returns.
-        thread.run_custom_job(move || {});
-        thread.wait_for_search_finished();
-
-        thread
+        Ok(thread)
     }
 
     // Thread idle loop implementation from thread.cpp
@@ -1698,31 +1743,32 @@ impl ThreadPool {
         shared_state: SharedState,
         update_context: Arc<RwLock<UpdateContext>>,
     ) {
+        self.try_set(numa_config, shared_state, update_context)
+            .expect("failed to configure search workers");
+    }
+
+    pub fn try_set(
+        &mut self,
+        numa_config: Arc<NumaConfig>,
+        shared_state: SharedState,
+        update_context: Arc<RwLock<UpdateContext>>,
+    ) -> io::Result<()> {
         let num_threads = shared_state
             .options
             .read()
             .unwrap()
             .get("Threads")
             .and_then(|o| o.get_int())
-            .unwrap_or(1) as usize;
+            .unwrap_or(1);
+        let num_threads = usize::try_from(num_threads)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut threads = Vec::new();
+        threads
+            .try_reserve_exact(num_threads)
+            .map_err(io::Error::other)?;
 
-        // Adopt the engine-wide SearchControl so the pool's `stop`/`increaseDepth`
-        // and the Workers' lock-free flags are literally the same atomics.
-        self.search_control = Arc::clone(&shared_state.search_control);
-
-        // Clear existing threads
-        if !self.threads.is_empty() {
-            // Every thread, not just the main one: dropping an `Arc<Thread>` whose
-            // worker is still searching asserts in `Thread::drop`.
-            for thread in &self.threads {
-                thread.wait_for_search_finished();
-            }
-            self.threads.clear();
-            self.bound_thread_to_numa_node.clear();
-        }
-
-        if num_threads == 0 {
-            return;
+        for thread in &self.threads {
+            thread.wait_for_search_finished();
         }
 
         // Determine NUMA binding policy
@@ -1744,11 +1790,9 @@ impl ThreadPool {
             _ => true, // "system" or user-specified
         };
 
-        self.numa_config = numa_config.clone();
-
         // Left empty when threads are not bound; callers treat an empty vector as
         // no binding, matching C++.
-        self.bound_thread_to_numa_node = if do_bind_threads {
+        let bound_thread_to_numa_node = if do_bind_threads && num_threads != 0 {
             numa_config.distribute_threads_among_numa_nodes(num_threads)
         } else {
             Vec::new()
@@ -1756,11 +1800,7 @@ impl ThreadPool {
 
         let mut counts = std::collections::BTreeMap::new();
         for thread in 0..num_threads {
-            let node = self
-                .bound_thread_to_numa_node
-                .get(thread)
-                .copied()
-                .unwrap_or(0);
+            let node = bound_thread_to_numa_node.get(thread).copied().unwrap_or(0);
             *counts.entry(node).or_insert(0usize) += 1;
         }
         let mut histories = std::collections::BTreeMap::new();
@@ -1774,7 +1814,7 @@ impl ThreadPool {
                 histories.insert(node, history);
             };
             if do_bind_threads {
-                numa_config.execute_on_numa_node(node, create);
+                numa_config.execute_on_numa_node(node, create)?;
             } else {
                 create();
             }
@@ -1785,8 +1825,7 @@ impl ThreadPool {
         for thread_id in 0..num_threads {
             // Unbound threads all belong to node 0, as C++ assumes when the
             // binding vector is empty.
-            let numa_id = self
-                .bound_thread_to_numa_node
+            let numa_id = bound_thread_to_numa_node
                 .get(thread_id)
                 .copied()
                 .unwrap_or(0);
@@ -1799,8 +1838,6 @@ impl ThreadPool {
             shared_state_clone.shared_histories = Arc::clone(&histories[&numa_id]);
             let update_context_clone = update_context.clone();
             let numa_config_clone = numa_config.clone();
-
-            let mut thread_opt = None;
 
             // Define creation logic
             let create_thread = move || {
@@ -1833,23 +1870,23 @@ impl ThreadPool {
             };
 
             // Ensure the worker thread inherits the intended NUMA affinity at creation.
-            if do_bind_threads {
-                // Execute creation on specific NUMA node to ensure Thread object allocation locality
-                let thread_slot = &mut thread_opt;
-                self.numa_config.execute_on_numa_node(numa_id, move || {
-                    *thread_slot = Some(create_thread());
-                });
+            let thread = if do_bind_threads {
+                numa_config.execute_on_numa_node(numa_id, create_thread)??
             } else {
-                thread_opt = Some(create_thread());
-            }
-
-            self.threads.push(thread_opt.unwrap());
+                create_thread()?
+            };
+            threads.push(thread);
         }
 
+        self.search_control = Arc::clone(&shared_state.search_control);
+        self.numa_config = numa_config;
+        self.bound_thread_to_numa_node = bound_thread_to_numa_node;
+        self.threads = threads;
         self.clear();
         if let Some(main_thread) = self.main_thread() {
             main_thread.wait_for_search_finished();
         }
+        Ok(())
     }
 
     /// Clear thread pool state
@@ -2479,12 +2516,14 @@ mod tests {
         let before = NumaConfig::linux_allowed_cpus().expect("read affinity");
         let cpu = *before.iter().next().unwrap();
         let config = NumaConfig::from_string(&cpu.to_string()).unwrap();
-        config.execute_on_numa_node(0, || {
-            assert_eq!(
-                NumaConfig::linux_allowed_cpus().unwrap(),
-                std::collections::BTreeSet::from([cpu])
-            );
-        });
+        config
+            .execute_on_numa_node(0, || {
+                assert_eq!(
+                    NumaConfig::linux_allowed_cpus().unwrap(),
+                    std::collections::BTreeSet::from([cpu])
+                );
+            })
+            .unwrap();
         assert_eq!(NumaConfig::linux_allowed_cpus().unwrap(), before);
         let result =
             std::panic::catch_unwind(|| config.execute_on_numa_node(0, || panic!("probe")));

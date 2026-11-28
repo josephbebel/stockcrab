@@ -178,3 +178,23 @@ pub fn pop_lsb(bb: &mut Bitboard) -> Square {
     *bb &= bb.wrapping_sub(1);
     square
 }
+
+/// Least significant occupied square, or `None` for an empty bitboard.
+#[inline]
+pub fn try_lsb(bb: Bitboard) -> Option<Square> {
+    core::num::NonZeroU64::new(bb).map(lsb_nonzero)
+}
+
+/// Most significant occupied square, or `None` for an empty bitboard.
+#[inline]
+pub fn try_msb(bb: Bitboard) -> Option<Square> {
+    core::num::NonZeroU64::new(bb).map(|bb| fast::msb(bb.get()))
+}
+
+/// Remove and return the least significant square, if there is one.
+#[inline]
+pub fn try_pop_lsb(bb: &mut Bitboard) -> Option<Square> {
+    let square = try_lsb(*bb)?;
+    *bb &= bb.wrapping_sub(1);
+    Some(square)
+}

@@ -81,6 +81,7 @@ pub struct Analysis {
 #[non_exhaustive]
 pub enum AnalysisError {
     Network { path: PathBuf, source: io::Error },
+    Setup(io::Error),
     Position(PositionSetError),
     InvalidLimit(SearchLimit),
     NoResult,
@@ -92,6 +93,7 @@ impl fmt::Display for AnalysisError {
             Self::Network { path, source } => {
                 write!(f, "cannot load NNUE {}: {source}", path.display())
             }
+            Self::Setup(error) => write!(f, "cannot start analysis engine: {error}"),
             Self::Position(error) => write!(f, "invalid position: {error}"),
             Self::InvalidLimit(limit) => write!(f, "invalid search limit: {limit:?}"),
             Self::NoResult => f.write_str("search finished without producing an analysis"),
@@ -102,7 +104,7 @@ impl fmt::Display for AnalysisError {
 impl std::error::Error for AnalysisError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Network { source, .. } => Some(source),
+            Self::Network { source, .. } | Self::Setup(source) => Some(source),
             Self::Position(source) => Some(source),
             _ => None,
         }
@@ -123,7 +125,7 @@ impl Analyzer {
             source,
         })?;
         Ok(Self {
-            engine: Engine::with_analysis_network(network),
+            engine: Engine::with_analysis_network(network).map_err(AnalysisError::Setup)?,
         })
     }
 

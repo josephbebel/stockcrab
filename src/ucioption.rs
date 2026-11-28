@@ -364,6 +364,10 @@ impl OptionsMap {
     /// Parse `setoption name <name> value <value>` matching C++ behavior
     /// Returns the canonical option name only when the update was accepted.
     pub fn setoption(&mut self, line: &str) -> Option<String> {
+        self.setoption_with_previous(line).map(|(name, _)| name)
+    }
+
+    pub(crate) fn setoption_with_previous(&mut self, line: &str) -> Option<(String, String)> {
         let mut parts = crate::misc::split_cpp_whitespace(line);
         let mut name = String::new();
 
@@ -388,12 +392,13 @@ impl OptionsMap {
 
         if self.count(&name) > 0 {
             if let Some(opt) = self.get_mut(&name) {
+                let previous = opt.current.clone();
                 let info = opt.assign(&value)?;
                 let accepted_name = opt.name.clone();
                 if let Some(callback) = &self.on_info {
                     callback(info);
                 }
-                return Some(accepted_name);
+                return Some((accepted_name, previous));
             }
         } else {
             crate::uci::UciEngine::write_stdout_bytes(

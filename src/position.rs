@@ -1249,16 +1249,18 @@ impl Position {
     }
 
     /// Sets up a position from a material code such as "KQvK" (strong side first,
-    /// ASCII only), as used for tablebase/endgame probing. Panics if the code is
-    /// malformed. Mirrors C++ `set(code, c)`.
+    /// ASCII only), as used for tablebase/endgame probing.
     pub fn set_code(&mut self, code: &str, c: Color) -> Result<&mut Self, PositionSetError> {
-        assert!(code.starts_with('K'));
-        let find_next_k = code[1..].find('K').map(|i| i + 1).unwrap_or(code.len());
-        let vpos = code.find('v').unwrap_or(code.len());
-        let weak = &code[find_next_k..];
-        let strong = &code[..core::cmp::min(vpos, find_next_k)];
-        assert!(!weak.is_empty() && weak.len() < 8);
-        assert!(!strong.is_empty() && strong.len() < 8);
+        let invalid = || PositionSetError::new(format!("Invalid material code: {code}"));
+        let tail = code.strip_prefix('K').ok_or_else(invalid)?;
+        let next_king = tail.find('K').ok_or_else(invalid)? + 1;
+        let (strong, weak) = code.split_at(next_king);
+        let strong = strong.strip_suffix('v').unwrap_or(strong);
+        for side in [strong, weak] {
+            if side.len() > 7 || !side.as_bytes()[1..].iter().all(|b| b"QRBNP".contains(b)) {
+                return Err(invalid());
+            }
+        }
         // C++ lowercases only sides[c]: for c == White that is the weak side (index 0), for
         // c == Black the strong side. Lowercasing both would give two black kings and a zero
         // material key, breaking Syzygy lookups.
@@ -1588,6 +1590,17 @@ impl Position {
     #[inline(always)]
     pub fn castling_rook_square(&self, cr: CastlingRights) -> Square {
         self.castling_rook_square[cr.bits() as usize].expect("castling right without a rook square")
+    }
+
+    /// The rook's starting square for a single castling right held by this position.
+    pub fn try_castling_rook_square(&self, cr: CastlingRights) -> Option<Square> {
+        if !self.can_castle(cr) {
+            return None;
+        }
+        self.castling_rook_square
+            .get(cr.bits() as usize)
+            .copied()
+            .flatten()
     }
 
     // -------------------------------------------------------------------
