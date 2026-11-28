@@ -742,6 +742,20 @@ impl Worker {
                     &self.root_pos,
                 ),
             };
+            if let Some(result) = &self.search_control.analysis {
+                *result.lock().unwrap() = Some(crate::analysis::Analysis {
+                    best_move: None,
+                    principal_variation: Vec::new(),
+                    score: info.score,
+                    score_bound: crate::analysis::ScoreBound::Exact,
+                    depth: 0,
+                    selective_depth: 0,
+                    nodes: 0,
+                    elapsed: std::time::Duration::from_millis(
+                        (crate::misc::now() - self.limits.start_time).max(0) as u64,
+                    ),
+                });
+            }
             self.main_manager().call_on_update_no_moves(info);
             let bestmove = UciEngine::move_str(Move::none(), self.root_pos.is_chess960());
             self.main_manager().call_on_bestmove(&bestmove, "");
@@ -870,16 +884,17 @@ impl Worker {
             uci_pv_sent = false;
         }
 
-        // Send PV info if it has changed since the last output in iterative_deepening().
-        if !uci_pv_sent || best_thread_used {
+        // Send changed PV info to UCI, or collect the analyzer's final result.
+        if !uci_pv_sent || best_thread_used || self.search_control.analysis.is_some() {
             let depth = self.root_depth;
             let extended_scores = self.extend_tb_pvs();
-            self.main_manager().pv(
+            self.main_manager().report_pv(
                 self,
                 &self.shared_state.threads.read().unwrap(),
                 self.tt(),
                 depth,
                 &extended_scores,
+                true,
             );
         }
 

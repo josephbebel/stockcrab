@@ -731,6 +731,14 @@ impl Default for Position {
 }
 
 impl Position {
+    /// Construct a position from a validated FEN, with empty repetition history.
+    pub fn from_fen(fen: &str, is_chess960: bool) -> Result<Self, PositionSetError> {
+        crate::bitboard::init();
+        let mut position = Self::empty_builder();
+        position.set_fen_in_place(fen, is_chess960)?;
+        Ok(position)
+    }
+
     // Private builder: never published by a safe constructor before FEN validation finishes.
     fn empty_builder() -> Self {
         // The pointer has the provenance of the whole ring.

@@ -116,6 +116,26 @@ commands from a terminal, including `bench`, `speedtest`, `eval`, `d`, `go perft
 The UCI options are those of Stockfish, including `Threads`, `Hash`, `MultiPV`, `Skill Level`,
 `UCI_LimitStrength`, `UCI_Elo`, `SyzygyPath` and `NumaPolicy`.
 
+## Use as a Rust library
+
+`stockcrab::analysis::Analyzer` is the supported entry point for in-process analysis.
+It takes an explicit path to the NNUE file and returns errors for invalid networks,
+positions, and limits. Calls block until search finishes and return the best move,
+typed principal variation, score, and search statistics. Reuse an analyzer across
+positions to keep its worker and network loaded.
+
+From a source checkout with the network downloaded:
+
+```bash
+cargo run --release --example analyze -- nn-684d0e60e71d.nnue \
+  'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1' 10
+```
+
+See [the example source](examples/analyze.rs) for the library calls. Use
+`SearchLimit::Nodes` or `SearchLimit::Time` for approximate budgets.
+`Analyzer::analyze_position` also supports an existing position with Chess960
+rules or move history. A FEN alone contains no repetition history.
+
 ## Strength and speed
 
 Recorded at Stockfish `3e8fde75`: Stockcrab (`make build-native`) against C++ at the same commit
@@ -154,8 +174,8 @@ comparison to random positions and tablebase probing. See [CONTRIBUTING.md](CONT
   implemented there.
 * Not ported: the RISC-V vector, LoongArch and PowerPC kernels. Other targets use the scalar code.
 
-The library API is not stable; the crate is meant to be used as an engine binary. As in
-Stockfish, tablebase files are memory-mapped and must not be modified while the engine runs,
+The low-level engine modules follow Stockfish's internal layout and may change with
+upstream syncs. As in Stockfish, tablebase files are memory-mapped and must not be modified while the engine runs,
 and engines of the same user share one copy of the network weights in memory.
 
 Library users can enable the optional `serde` feature to serialize and deserialize search

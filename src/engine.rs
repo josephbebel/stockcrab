@@ -224,6 +224,14 @@ impl Drop for Engine {
 impl Engine {
     /// Create a new engine instance
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::with_network(path, None)
+    }
+
+    pub(crate) fn with_analysis_network(network: Network) -> Self {
+        Self::with_network(None, Some(network))
+    }
+
+    fn with_network(path: Option<PathBuf>, analysis_network: Option<Network>) -> Self {
         // Initialize bitboard tables, movegen tables, and position module
         crate::bitboard_fast::init();
         crate::movegen::init();
@@ -244,7 +252,11 @@ impl Engine {
         let options = Arc::new(RwLock::new(OptionsMap::new()));
         let tt = Arc::new(RwLock::new(TranspositionTable::new()));
         let thread_pool_data = Arc::new(RwLock::new(ThreadPool::new()));
-        let search_control = Arc::new(SearchControl::new());
+        let mut search_control = SearchControl::new();
+        if analysis_network.is_some() {
+            search_control.analysis = Some(Mutex::new(None));
+        }
+        let search_control = Arc::new(search_control);
 
         // Create update context with default callbacks
         let update_context = Arc::new(RwLock::new(ThreadUpdateContext {
@@ -279,11 +291,19 @@ impl Engine {
 
         // Add UCI options
         engine.init_options();
+        if analysis_network.is_some() {
+            // An embedded analyzer must not inherit another engine's process-wide tables.
+            engine
+                .get_options_mut()
+                .get_mut("SyzygyProbeLimit")
+                .unwrap()
+                .set("0");
+        }
 
         // Build and install the default network, then (re)initialise threads.
         // Mirrors `network = get_default_network(); threads.clear();
         // threads.ensure_network_replicated(); resize_threads();`
-        let default_network = engine.get_default_network();
+        let default_network = analysis_network.unwrap_or_else(|| engine.get_default_network());
         engine.network = LazyNumaReplicated::new(default_network);
         engine.thread_pool_data.write().unwrap().clear();
         engine
@@ -510,7 +530,10 @@ impl Engine {
     pub fn go(&mut self, limits: LimitsType) {
         assert_eq!(limits.perft, 0);
         self.verify_network();
+        self.start_search(limits);
+    }
 
+    fn start_search(&mut self, limits: LimitsType) {
         // Use the shared thread pool data that the Workers also use
         {
             // READ guard, not write. `start_thinking` and `set_stop` both take `&self`
@@ -528,6 +551,24 @@ impl Engine {
             // flag. Resetting here could erase the stop that it is waiting for.
             thread_pool.start_thinking(&self.options, &self.pos, limits);
         } // Release read guard here
+    }
+
+    pub(crate) fn analyze_position(
+        &mut self,
+        position: Position,
+        mut limits: LimitsType,
+    ) -> Option<crate::analysis::Analysis> {
+        self.pos = position;
+        limits.start_time = crate::misc::now();
+        // The analyzer's constructor loaded its explicit network successfully.
+        self.start_search(limits);
+        self.wait_for_search_finished();
+        self.search_control
+            .analysis
+            .as_ref()?
+            .lock()
+            .unwrap()
+            .take()
     }
 
     /// Stop searching (non-blocking)

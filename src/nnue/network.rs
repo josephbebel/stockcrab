@@ -25,7 +25,7 @@ use core::ptr;
 use std::alloc::{alloc_zeroed, dealloc};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bitboard::{FILE_A_BB, FILE_B_BB, FILE_C_BB, FILE_D_BB, popcount};
@@ -446,11 +446,22 @@ impl Network {
             PathBuf::from(dir).join(evalfile_path)
         };
 
-        let file = File::open(&path)?;
+        self.load_file(&path, evalfile_path)
+    }
+
+    /// Load one explicit file, without probing the working or executable directory.
+    pub(crate) fn from_path(path: &Path) -> io::Result<Self> {
+        let mut network = Self::new();
+        network.load_file(path, &path.to_string_lossy())?;
+        Ok(network)
+    }
+
+    fn load_file(&mut self, path: &Path, name: &str) -> io::Result<()> {
+        let file = File::open(path)?;
 
         #[cfg(unix)]
         if let Some(description) = self.load_into_shared(&file)? {
-            self.eval_file.current = evalfile_path.to_string();
+            self.eval_file.current = name.to_string();
             self.eval_file.net_description = description;
             return Ok(());
         }
@@ -464,7 +475,7 @@ impl Network {
         let mut reader = BufReader::with_capacity(1 << 20, file);
 
         if let Some(description) = self.load_from_stream(&mut reader)? {
-            self.eval_file.current = evalfile_path.to_string();
+            self.eval_file.current = name.to_string();
             self.eval_file.net_description = description;
             Ok(())
         } else {

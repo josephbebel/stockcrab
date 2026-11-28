@@ -16,15 +16,16 @@
 
 //! Stockcrab: a Rust port of the Stockfish UCI chess engine.
 //!
-//! The crate is built to produce the `stockcrab` binary; the library exists so the
-//! integration tests, benchmarks and tools can reach the engine's internals. **It is not
-//! a stable API**: modules are public for those users and may change with any upstream
-//! sync. Each module mirrors the like-named Stockfish source file (`search` <->
+//! For embedding, start with [`analysis::Analyzer`]. It loads an explicit NNUE file
+//! and returns typed results from a blocking search. The `analysis` module is the
+//! supported library entry point. The low-level engine modules may change with any
+//! upstream sync. Each mirrors the like-named Stockfish source file (`search` <->
 //! `search.cpp`, `nnue::network` <-> `nnue/network.cpp`, ...), which is what keeps new
 //! upstream commits easy to port.
 //!
-//! The usual entry points are [`uci::UciEngine`] (the UCI command loop, as in `main`)
-//! and [`engine::Engine`] (position, search and options without the text protocol).
+//! [`uci::UciEngine`] is the UCI command loop used by the binary.
+//! Low-level [`engine::Engine`] methods retain UCI behavior, including exiting the
+//! process when a search requires a network that could not be loaded.
 //! Low-level [`position::Position`] move/null-move and undo operations are unsafe:
 //! callers must supply legal moves (and not in check for a null move) and undo in reverse
 //! order; [`position::Position::do_move_owned`] is the checked alternative. The states live
@@ -45,6 +46,7 @@ compile_error!(
      (an x86 CPU name was probably passed on an ARM host)"
 );
 
+pub mod analysis;
 pub mod benchmark;
 #[path = "bitboard_api.rs"]
 pub mod bitboard;

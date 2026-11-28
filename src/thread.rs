@@ -741,6 +741,7 @@ pub struct SearchControl {
     pub stop: AtomicBool,
     pub increase_depth: AtomicBool,
     pub ponder: Arc<AtomicBool>,
+    pub(crate) analysis: Option<Mutex<Option<crate::analysis::Analysis>>>,
 }
 
 impl SearchControl {
@@ -749,6 +750,7 @@ impl SearchControl {
             stop: AtomicBool::new(false),
             increase_depth: AtomicBool::new(true),
             ponder: Arc::new(AtomicBool::new(false)),
+            analysis: None,
         }
     }
 
@@ -1137,6 +1139,22 @@ impl SearchManager {
         depth: Depth,
         extended_scores: &[Option<Value>],
     ) {
+        self.report_pv(worker, threads, tt, depth, extended_scores, false);
+    }
+
+    pub(crate) fn report_pv(
+        &self,
+        worker: &Worker,
+        threads: &ThreadPool,
+        tt: &TranspositionTable,
+        depth: Depth,
+        extended_scores: &[Option<Value>],
+        final_report: bool,
+    ) {
+        let analysis = worker.shared_state.search_control.analysis.as_ref();
+        if !final_report && analysis.is_some() {
+            return;
+        }
         // Always use the deadlock-safe versions that avoid locking the current worker
         let nodes = threads.nodes_searched_from_worker(worker);
         let pos = &worker.root_pos;
@@ -1205,6 +1223,36 @@ impl SearchManager {
             } else {
                 &rm.pv
             };
+
+            // TB and previous scores are exact, even though their bound flags may say otherwise.
+            let (lower, upper) = if is_tb_score || use_previous_score {
+                (false, false)
+            } else {
+                (rm.inexact_lower, rm.inexact_upper)
+            };
+            if let Some(result) = analysis {
+                use crate::analysis::ScoreBound;
+                let pv = if pv.is_empty() { &rm.pv } else { pv };
+                *result.lock().unwrap() = Some(crate::analysis::Analysis {
+                    best_move: rm.pv.first().copied(),
+                    principal_variation: pv.clone(),
+                    score: crate::score::Score::from_value(v, pos),
+                    score_bound: if lower {
+                        ScoreBound::Lower
+                    } else if upper {
+                        ScoreBound::Upper
+                    } else {
+                        ScoreBound::Exact
+                    },
+                    depth: d,
+                    selective_depth: rm.sel_depth,
+                    nodes,
+                    elapsed: std::time::Duration::from_millis(
+                        self.tm.read().unwrap().elapsed_time().max(0) as u64,
+                    ),
+                });
+                return;
+            }
             let pv_string = pv
                 .iter()
                 .map(|&mv| crate::uci::UciEngine::move_str(mv, pos.is_chess960()))
@@ -1217,12 +1265,9 @@ impl SearchManager {
                 String::new()
             };
 
-            // TB and previous scores are exact, even though their bound flags may say otherwise.
-            let bound = if is_tb_score || use_previous_score {
-                String::new()
-            } else if rm.inexact_lower {
+            let bound = if lower {
                 "lowerbound".to_string()
-            } else if rm.inexact_upper {
+            } else if upper {
                 "upperbound".to_string()
             } else {
                 String::new()
