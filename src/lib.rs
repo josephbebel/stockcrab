@@ -24,8 +24,8 @@
 //! upstream commits easy to port.
 //!
 //! [`uci::UciEngine`] is the UCI command loop used by the binary.
-//! Low-level [`engine::Engine`] methods retain UCI behavior, including exiting the
-//! process when a search requires a network that could not be loaded.
+//! [`engine::Engine::go`] follows UCI behavior and exits the process if the
+//! network is unavailable. [`engine::Engine::try_go`] returns that error to the caller.
 //! Low-level [`position::Position`] move/null-move and undo operations are unsafe:
 //! callers must supply legal moves (and not in check for a null move) and undo in reverse
 //! order; [`position::Position::do_move_owned`] is the checked alternative. The states live

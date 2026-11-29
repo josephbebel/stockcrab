@@ -14,7 +14,7 @@ config = dict(
 )
 exe = "stockcrab.exe" if target.startswith("windows-") else "stockcrab"
 network = config["STOCKCRAB_NETWORK"]
-command = f".\\{exe} bench" if exe.endswith(".exe") else f"./{exe} bench"
+launcher = f".\\{exe}" if exe.endswith(".exe") else f"./{exe}"
 output = Path(sys.argv[2]) if len(sys.argv) > 2 else root / "dist"
 output.mkdir(exist_ok=True)
 archive = output / f"stockcrab-{target}.zip"
@@ -24,14 +24,16 @@ with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as package:
         package.write(root / name, name)
     package.writestr("RUN.txt", f"""Stockcrab {target}
 
-Download {network} directly from Stockfish and place it next to {exe}.
+Run from the extracted directory.
+{launcher} fetch-net
+
+You can also download {network} directly from Stockfish and place it next to {exe}.
 https://tests.stockfishchess.org/api/nn/{network}
 
 Network SHA-256
 {config["STOCKCRAB_NETWORK_SHA256"]}
 
-Run from the extracted directory.
-{command}
+{launcher} bench
 
 Expected Nodes searched: {config["BENCH_NODES"]}
 """)

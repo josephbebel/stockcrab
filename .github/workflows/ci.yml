@@ -83,9 +83,6 @@ jobs:
         run: cd tests/fixtures/syzygy && sha256sum -c SHA256SUMS
       - name: Build
         run: cargo build --release --features fetch-net ${{ matrix.features }}
-      - name: Verify network with the built CLI
-        shell: bash
-        run: ./target/release/stockcrab fetch-net .
       - name: Bench smoke test
         shell: bash
         run: |
@@ -94,7 +91,10 @@ jobs:
           n=$(awk '/Nodes searched/{print $NF}' bench.log)
           [ "$n" = "$BENCH_NODES" ] || { echo "bench nodes $n != $BENCH_NODES"; exit 1; }
       - name: Test
-        run: cargo test --release ${{ matrix.features }} -- --test-threads=1
+        run: cargo test --release --features fetch-net ${{ matrix.features }} -- --test-threads=1
+      - name: Verify the CLI before packaging
+        shell: bash
+        run: ./target/release/stockcrab fetch-net .
       - uses: actions/setup-python@v5
         if: matrix.artifact != ''
         with:
@@ -186,7 +186,7 @@ jobs:
       # Builds the packaged crate from the .crate tarball (needs no network file),
       # which proves `exclude` in Cargo.toml leaves everything required to build.
       - name: Package and verify build
-        run: cargo package --locked
+        run: cargo package --locked --all-features
 
   # The declared `rust-version` in Cargo.toml is 1.98 (AArch64 dot-product intrinsics);
   # keep this toolchain pin in sync with it.
@@ -198,5 +198,5 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --lib --bins
+      - run: cargo build --lib --bins --all-features --locked
       - run: cargo check --lib --bins --features neon-dotprod --target aarch64-unknown-linux-gnu
