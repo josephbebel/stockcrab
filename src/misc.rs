@@ -70,15 +70,15 @@ pub fn engine_info(to_uci: bool) -> String {
 /// Warns when this binary was compiled without the CPU features the NNUE
 /// kernels need. The SIMD paths are selected at compile time (like the C++
 /// `ARCH=` Makefile variable), so a plain `cargo build --release` on x86-64
-/// targets baseline SSE2 and runs the scalar affine layers, roughly 10x slower.
+/// targets baseline SSE2 and uses simpler NNUE kernels.
 /// On AArch64 a target without `dotprod` (e.g. the Linux baseline) gets the
 /// plain NEON kernels unless the `neon-dotprod` Cargo feature is enabled.
 pub fn build_performance_warning() -> Option<&'static str> {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
     {
         Some(
-            "warning: this build targets baseline x86-64 and uses scalar NNUE code \
-             (about 10x slower). Build with `make build-x86-64-v3` or `make build-native`.",
+            "warning: this build targets baseline x86-64. For faster NNUE kernels, \
+             build with `make build-x86-64-v3` or `make build-native`.",
         )
     }
     #[cfg(all(target_arch = "aarch64", not(stockcrab_dotprod)))]
@@ -250,8 +250,10 @@ pub fn isa_report() -> String {
             "AVX2 (compile-time)"
         } else if cfg!(target_feature = "ssse3") {
             "SSSE3 (compile-time)"
+        } else if cfg!(target_feature = "sse2") {
+            "SSE2 sparse input / scalar dense layers (compile-time)"
         } else {
-            "scalar (compile-time; about 10x slower)"
+            "scalar (compile-time)"
         };
         s.push_str(&format!(
             "Accumulator update kernel: {accumulator}\n\

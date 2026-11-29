@@ -485,10 +485,16 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
 
     const PADDED_INPUT_DIMENSIONS: usize = IN_DIMS.div_ceil(MAX_SIMD_WIDTH) * MAX_SIMD_WIDTH;
 
-    #[cfg(any(target_feature = "ssse3", target_feature = "neon"))]
-    const CHUNK_SIZE: usize = 4;
-    #[cfg(not(any(target_feature = "ssse3", target_feature = "neon")))]
-    const CHUNK_SIZE: usize = 1;
+    const CHUNK_SIZE: usize = if cfg!(any(target_feature = "ssse3", target_feature = "neon")) {
+        4
+    } else if cfg!(all(target_arch = "x86_64", target_feature = "sse2"))
+        && IN_DIMS.is_multiple_of(32)
+        && OUT_DIMS == 32
+    {
+        2
+    } else {
+        1
+    };
 
     /// Number of 32-bit chunks for sparse propagation
     const NUM_CHUNKS: usize = IN_DIMS.div_ceil(8) * 2;
@@ -525,7 +531,7 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
 
     /// Get weight index
     const fn get_weight_index(i: usize) -> usize {
-        if cfg!(any(target_feature = "ssse3", target_feature = "neon")) {
+        if Self::CHUNK_SIZE > 1 {
             Self::get_weight_index_scrambled(i)
         } else {
             i
@@ -604,7 +610,61 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
         }
         #[cfg(not(any(target_feature = "ssse3", target_feature = "neon")))]
         {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if Self::CHUNK_SIZE == 2 {
+                // SAFETY: SSE2 is enabled, the shape is 32 outputs with input a multiple
+                // of 32, and the length assertions above cover all loads and stores.
+                unsafe { self.propagate_sse2_pairs(input, output) };
+                return;
+            }
             self.propagate_dense_i32(input, output);
+        }
+    }
+
+    /// Accumulate only nonzero two-byte feature pairs into the 32 outputs.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_feature = "ssse3")
+    ))]
+    unsafe fn propagate_sse2_pairs(&self, input: &[u8], output: &mut [i32]) {
+        use core::arch::x86_64::*;
+
+        let zero = _mm_setzero_si128();
+        let out = output.as_mut_ptr();
+        let mut acc: [__m128i; 8] =
+            core::array::from_fn(|i| _mm_loadu_si128(out.add(4 * i).cast()));
+        for base in (0..IN_DIMS).step_by(32) {
+            let x = input.as_ptr().add(base);
+            // Signed saturation preserves whether a word was zero, even if its
+            // high byte has the sign bit set. Actual NNUE activations are <=127.
+            let pairs =
+                _mm_packs_epi16(_mm_loadu_si128(x.cast()), _mm_loadu_si128(x.add(16).cast()));
+            let mut bits = !_mm_movemask_epi8(_mm_cmpeq_epi8(pairs, zero)) as u16;
+            while bits != 0 {
+                let i = base + 2 * bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let input_pair =
+                    _mm_set1_epi32(i32::from(input[i]) | (i32::from(input[i + 1]) << 16));
+                let row = self.weights.as_ptr().add(i * OUT_DIMS);
+                for o in 0..4 {
+                    // The weight buffer is aligned and each row and load offset
+                    // is a multiple of 16 bytes in this layout.
+                    let w = _mm_load_si128(row.add(o * 16).cast());
+                    let signs = _mm_cmpgt_epi8(zero, w);
+                    acc[2 * o] = _mm_add_epi32(
+                        acc[2 * o],
+                        _mm_madd_epi16(input_pair, _mm_unpacklo_epi8(w, signs)),
+                    );
+                    acc[2 * o + 1] = _mm_add_epi32(
+                        acc[2 * o + 1],
+                        _mm_madd_epi16(input_pair, _mm_unpackhi_epi8(w, signs)),
+                    );
+                }
+            }
+        }
+        for (i, value) in acc.into_iter().enumerate() {
+            _mm_storeu_si128(out.add(4 * i).cast(), value);
         }
     }
 
@@ -1308,8 +1368,7 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
     /// Dense propagation fallback (i32 output): scalar builds, and AArch64 shapes the NEON
     /// kernels do not cover. Adds to the biases already in `output`.
     ///
-    /// Weights are addressed through `get_weight_index`, which is the identity in scalar builds
-    /// and the chunk-scrambled layout under NEON.
+    /// Weights are addressed through `get_weight_index`, independent of the physical layout.
     #[cfg(any(
         not(any(target_feature = "ssse3", target_feature = "neon")),
         target_arch = "aarch64"
@@ -1331,12 +1390,8 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
     /// Test-only reference implementation, in terms of the *logical* weight
     /// matrix: `output[k] = biases[k] + sum_j input[j] * W[k][j]`.
     ///
-    /// The physical storage of `W` depends on `CHUNK_SIZE`: 4 on SSSE3/NEON,
-    /// where `read_parameters` scrambles the weights into the column-major
-    /// chunk order the sparse kernels index, and 1 otherwise, where they are
-    /// stored plainly as `k * PADDED_INPUT_DIMENSIONS + j`. Addressing through
-    /// `get_weight_index` — a bijection onto the storage array under both
-    /// layouts — keeps this reference valid for either build.
+    /// The physical storage of `W` depends on the kernel selected by
+    /// `get_weight_index`, which maps logical indices to the packed weights.
     #[cfg(test)]
     pub fn propagate_dense_i32_test(&self, input: &[u8], output: &mut [i32]) {
         let n = IN_DIMS.min(input.len()).min(Self::PADDED_INPUT_DIMENSIONS);
@@ -1385,9 +1440,7 @@ mod tests {
 
     /// Sets the *logical* weight connecting input `j` to output `k`.
     ///
-    /// These tests must hold for both storage layouts (`CHUNK_SIZE` 4 on
-    /// SSSE3/NEON builds, 1 on the portable baseline), so they never poke raw
-    /// storage indices; `get_weight_index` maps the logical position to
+    /// These tests never poke raw storage indices. `get_weight_index` maps the logical position to
     /// whichever slot the active layout uses.
     fn set_weight<const IN: usize, const OUT: usize>(
         layer: &mut AffineTransformSparseInput<IN, OUT>,

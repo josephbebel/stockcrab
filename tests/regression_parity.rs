@@ -1084,7 +1084,7 @@ fn setoption_numapolicy_changes_the_numa_config() {
 // ---------------------------------------------------------------------------
 // Shared history initialisation values
 //
-// `correctionHistory` is filled with -5 and `pawnHistory` with -1338 (C++
+// `correctionHistory` is filled with -5 and `pawnHistory` with -1292 (C++
 // `Search::Worker::clear()`, src/search.cpp). A wrong fill is invisible to any
 // test that only checks that search runs.
 // ---------------------------------------------------------------------------
@@ -1188,12 +1188,12 @@ fn worker_clear_uses_cpp_history_init_values() {
         }
     }
 
-    // captureHistory.fill(-742)
+    // captureHistory.fill(-731)
     for (pc, sq, pt) in [(0usize, 0usize, 0usize), (1, 2, 3), (15, 63, 7)] {
         assert_eq!(
             worker.capture_history[pc][sq][pt].get(),
-            -742,
-            "captureHistory[{pc}][{sq}][{pt}] should be filled with -742"
+            -731,
+            "captureHistory[{pc}][{sq}][{pt}] should be filled with -731"
         );
     }
 
@@ -1210,15 +1210,15 @@ fn worker_clear_uses_cpp_history_init_values() {
         );
     }
 
-    // continuationHistory[inCheck][capture].fill(-586)
+    // continuationHistory[inCheck][capture].fill(-553)
     for in_check in 0..2 {
         for capture in 0..2 {
             for (p1, s1, p2, s2) in [(0usize, 0usize, 0usize, 0usize), (7, 33, 2, 60)] {
                 assert_eq!(
                     worker.continuation_history()[in_check][capture][p1][s1][p2][s2].get(),
-                    -586,
+                    -553,
                     "continuationHistory[{in_check}][{capture}][{p1}][{s1}][{p2}][{s2}] \
-                     should be filled with -586"
+                     should be filled with -553"
                 );
             }
         }
@@ -1248,27 +1248,27 @@ fn worker_clear_uses_cpp_history_init_values() {
         );
     }
 
-    // sharedHistory.pawnHistory.clear_range(-1338, ...)
+    // sharedHistory.pawnHistory.clear_range(-1292, ...)
     let pawn_size = shared.pawn_history().get_size();
     for i in [0usize, 1, pawn_size / 2, pawn_size - 1] {
         for (pc, sq) in [(0usize, 0usize), (6, 31), (15, 63)] {
             assert_eq!(
                 shared.pawn_history()[i][pc][sq].get(),
-                -1338,
-                "pawnHistory[{i}][{pc}][{sq}] should be filled with -1338 (was -1238)"
+                -1292,
+                "pawnHistory[{i}][{pc}][{sq}] should be filled with -1292"
             );
         }
     }
 }
 
-/// `lowPlyHistory` is filled with 102 at the start of `iterative_deepening`
+/// `lowPlyHistory` is filled with 105 at the start of `iterative_deepening`
 /// (C++ `search.cpp`), not in `clear()`, so it needs an actual search. A depth-1
 /// search on a standalone main-thread worker is enough and takes ~1s.
 #[test]
-fn low_ply_history_is_filled_with_102_by_iterative_deepening() {
+fn low_ply_history_is_filled_with_105_by_iterative_deepening() {
     // The search evaluates positions, so it needs the real network.
     let Some(network) = load_network() else {
-        common::network_missing("low_ply_history_is_filled_with_102_by_iterative_deepening");
+        common::network_missing("low_ply_history_is_filled_with_105_by_iterative_deepening");
         return;
     };
     let shared = Arc::new(SharedHistories::new(1));
@@ -1316,8 +1316,8 @@ fn low_ply_history_is_filled_with_102_by_iterative_deepening() {
         for i in [0usize, 1234, 65535] {
             assert_eq!(
                 worker.low_ply_history[ply][i].get(),
-                102,
-                "lowPlyHistory[{ply}][{i}] should be filled with 102"
+                105,
+                "lowPlyHistory[{ply}][{i}] should be filled with 105"
             );
         }
     }

@@ -186,12 +186,14 @@ fn six_man_root_extends_the_pv_and_keeps_the_node_count() {
             fen: "5K2/5Q2/4q3/6P1/8/2p3k1/8/8 w - - 0 1",
             options: &[],
             depth: 12,
-            seldepth: "14",
+            seldepth: "16",
             score: "19999",
-            nodes: "8781",
-            tbhits: "496",
-            pv: "f7e6 g3h4 g5g6 h4h5 g6g7 c3c2 g7g8q h5h4 e6g4",
-            bestmove: "bestmove f7e6 ponder g3h4",
+            nodes: "9436",
+            tbhits: "538",
+            pv: "f7e6 g3g2 g5g6 g2g1 g6g7 g1f1 g7g8q f1f2 e6e2 f2e2 g8g1 e2d2 g1d4 d2c2 f8e7 c2b2 \
+                 e7d6 b2c2 d6c5 c2b3 d4b4 b3c2 c5c4 c2d2 b4c3 d2e2 c3g3 e2f1 g3h2 f1e1 h2g2 e1d1 c4d3 \
+                 d1c1 g2c2",
+            bestmove: "bestmove f7e6 ponder g3g2",
         },
     );
 }
@@ -206,12 +208,12 @@ fn six_man_root_prints_the_extended_pv() {
             fen: "1k5K/8/8/5B2/5Rn1/8/7p/8 b - - 0 1",
             options: &[],
             depth: 14,
-            seldepth: "15",
+            seldepth: "18",
             score: "19993",
-            nodes: "4686",
-            tbhits: "243",
-            pv: "h2h1q f5h7 h1a1 h8g8 g4f6 g8f8 f6h7 f8e7 a1e5 e7d7 e5g7 f4f7 g7f7 d7d6 f7f5 d6c6 \
-                 h7g5 c6b6 f5d5 b6a6 b8c7 a6a7 d5a2",
+            nodes: "4256",
+            tbhits: "200",
+            pv: "h2h1q f5h7 h1a1 h8g8 g4f6 g8f8 f6h7 f8g8 a1a2 g8g7 a2a7 g7g8 h7f6 g8f8 a7c5 f8f7 \
+                 c5c7 f7e6 c7f4 e6e7 f6d5 e7d7 f4f6 d7e8 f6e7",
             bestmove: "bestmove h2h1q ponder f5h7",
         },
     );
@@ -220,7 +222,7 @@ fn six_man_root_prints_the_extended_pv() {
 /// Five men with the probe limit below the man count: the tables hold the root
 /// position, but `SyzygyProbeLimit` keeps it out of the root probe (without the limit the
 /// root probe gives `cp 20000` with 6 tbhits). The search reaches the four-man tables and
-/// the 25-ply PV is the tablebase extension of the seldepth-15 search line.
+/// the 25-ply PV includes a tablebase extension.
 #[test]
 fn probe_limit_below_the_root_man_count_still_extends_the_pv() {
     check(
@@ -233,10 +235,10 @@ fn probe_limit_below_the_root_man_count_still_extends_the_pv() {
             depth: 11,
             seldepth: "12",
             score: "19999",
-            nodes: "1774",
-            tbhits: "82",
-            pv: "b1d1 c4c5 c2b2 c5c4 d1d2 c4b4 d2c2 b4a4 c2c4 a4a5 b2a3 a5b5 a3b3 b5a5 c4b4 a5a6 \
-                 b3a4 a6a7 a4a5 a7a8 a5b6 a8b8 b4c4 b8a8 c4c8",
+            nodes: "2865",
+            tbhits: "65",
+            pv: "b1d1 c4c5 c2b2 c5c4 d1d2 c4b4 d2c2 b4a4 c2c4 a4a5 b2a3 a5b5 a3b3 b5a5 c4b4 a5a6 b3a4 \
+                 a6a7 a4a5 a7a8 a5b6 a8b8 b4c4 b8a8 c4c8",
             bestmove: "bestmove b1d1 ponder c4c5",
         },
     );
@@ -253,13 +255,13 @@ fn pv_extension_that_finds_a_fifty_move_draw_corrects_the_printed_score() {
             fen: "8/8/6k1/3B4/3K4/4N3/8/8 w - - 54 106",
             options: &[],
             depth: 8,
-            seldepth: "9",
+            seldepth: "8",
             score: "0",
-            nodes: "1248",
+            nodes: "927",
             tbhits: "26",
-            pv: "d4e5 g6g7 e3f5 g7g6 d5e6 g6g5 f5e7 g5h6 e5f6 h6h7 e7g6 h7h6 e6g8 h6h5 g6e5 h5h4 \
-                 g8d5 h4h5 d5e4 h5h6 e5g4 h6h5 f6f5 h5h4 f5f4 h4h5 e4b1 h5h4 b1g6 h4h3 g4e3 h3h4 \
-                 e3g2 h4h3 f4f3 h3h2 g2f4 h2g1 g6d3 g1h2 f3f2 h2h1 f2g3 h1g1 f4h3 g1h1",
+            pv: "d4e5 g6g7 e3f5 g7g6 d5e6 g6g5 f5e7 g5h6 e5f6 h6h7 e7g6 h7h6 e6g8 h6h5 g6e5 h5h4 g8d5 \
+                 h4h5 d5e4 h5h6 e5g4 h6h5 f6f5 h5h4 f5f4 h4h5 e4b1 h5h4 b1g6 h4h3 g4e3 h3h4 e3g2 h4h3 \
+                 f4f3 h3h2 g2f4 h2g1 g6d3 g1h2 f3f2 h2h1 f2g3 h1g1 f4h3 g1h1",
             bestmove: "bestmove d4e5 ponder g6g7",
         },
     );

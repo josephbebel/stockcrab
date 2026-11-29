@@ -60,8 +60,6 @@ static mut BETWEEN_BB_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; SQUARE_NB]> =
 static mut LINE_BB_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; SQUARE_NB]> = MaybeUninit::uninit();
 static mut INVERSE_RAY_PASS_BB_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; SQUARE_NB]> =
     MaybeUninit::uninit();
-static mut DIAG_BB_STORAGE: MaybeUninit<[Bitboard; SQUARE_NB]> = MaybeUninit::uninit();
-static mut ANTIDIAG_BB_STORAGE: MaybeUninit<[Bitboard; SQUARE_NB]> = MaybeUninit::uninit();
 // Built once at startup and addressed directly in the hot attack paths, as in
 // C++'s static `PseudoAttacks` table.
 static mut PSEUDO_ATTACKS_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; PIECE_TYPE_NB]> =
@@ -75,20 +73,16 @@ static mut PAWN_ATTACKS_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; COLOR_NB]> 
 // Sliding attacks by hyperbola quintessence,
 // see https://www.chessprogramming.org/Hyperbola_Quintessence
 //
-// Rook and bishop attacks are computed together from one 64-byte, 32-byte-aligned DualMagic
+// Rook and bishop attacks are computed together from one 32-byte, 32-byte-aligned DualMagic
 // entry per square, on every target (C++ `DualMagic`, attacks.h): with AVX2 the three line masks
 // are three lanes of one vector, otherwise the scalar kernel handles each line in turn.
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug)]
 struct DualMagic {
-    mask_file: Bitboard,
     mask_diag: Bitboard,
     mask_antidiag: Bitboard,
-    mask_none: Bitboard,
-    r: Bitboard,
-    rr: Bitboard,
-    rank_attacks: &'static [u8; 64],
-    shift: u32,
+    mask_file: Bitboard,
+    square: Bitboard,
 }
 
 #[repr(align(32))]
@@ -123,13 +117,13 @@ const fn rank_attacks(file: usize, occupancy: usize) -> u8 {
     attacks
 }
 
-const fn build_rank_attacks() -> [[u8; 64]; 8] {
-    let mut table = [[0u8; 64]; 8];
+const fn build_rank_attacks() -> [[u8; 8]; 64] {
+    let mut table = [[0u8; 8]; 64];
     let mut file = 0;
     while file < 8 {
         let mut occupancy = 0;
         while occupancy < 64 {
-            table[file][occupancy] = rank_attacks(file, occupancy << 1);
+            table[occupancy][file] = rank_attacks(file, occupancy << 1);
             occupancy += 1;
         }
         file += 1;
@@ -137,10 +131,10 @@ const fn build_rank_attacks() -> [[u8; 64]; 8] {
     table
 }
 
-// Sliding attacks within a rank, indexed by the slider's file and the
-// 6 inner bits of the rank occupancy (edge squares never affect the
+// Sliding attacks within a rank, indexed by the six inner occupancy bits and
+// the slider's file (edge squares never affect the
 // attack set), yielding the 8-bit attack set on that rank
-static RANK_ATTACKS: [[u8; 64]; 8] = build_rank_attacks();
+static RANK_ATTACKS: [[u8; 8]; 64] = build_rank_attacks();
 
 static INIT_ONCE: Once = Once::new();
 
@@ -228,11 +222,7 @@ pub fn pawn_attacks_from_square(sq: Square, color: Color) -> Bitboard {
 /// in `b`. Matches C++ `pawn_single_push_bb(Color c, Bitboard b)`.
 #[inline(always)]
 pub fn pawn_single_push_bb(c: Color, b: Bitboard) -> Bitboard {
-    if c == Color::White {
-        shift(b, NORTH)
-    } else {
-        shift(b, SOUTH)
-    }
+    shift(b, crate::types::pawn_push(c))
 }
 
 /// Builds the "pawn pair" table at compile time.
@@ -332,11 +322,7 @@ fn build_dual_magics() -> AlignedDualMagics {
             mask_file: dual_line_mask(sq, NORTH, SOUTH),
             mask_diag: dual_line_mask(sq, NORTH_EAST, SOUTH_WEST),
             mask_antidiag: dual_line_mask(sq, NORTH_WEST, SOUTH_EAST),
-            mask_none: 0,
-            r: (1u64 << square).wrapping_mul(2),
-            rr: (1u64 << (63 - square)).wrapping_mul(2),
-            rank_attacks: &RANK_ATTACKS[file_of(sq) as usize],
-            shift: (8 * rank_of(sq) as usize) as u32,
+            square: square_bb(sq),
         }
     }))
 }
@@ -438,24 +424,6 @@ pub fn init() {
         });
 
         let dual_magics = build_dual_magics();
-
-        let diag = core::array::from_fn(|s| {
-            let sq = Square::from(s as u8);
-            dual_line_mask(sq, NORTH_EAST, SOUTH_WEST) | square_bb(sq)
-        });
-        let antidiag = core::array::from_fn(|s| {
-            let sq = Square::from(s as u8);
-            dual_line_mask(sq, NORTH_WEST, SOUTH_EAST) | square_bb(sq)
-        });
-        // SAFETY: one-time initialization before readers; each cast matches the storage type.
-        unsafe {
-            core::ptr::addr_of_mut!(DIAG_BB_STORAGE)
-                .cast::<[Bitboard; SQUARE_NB]>()
-                .write(diag);
-            core::ptr::addr_of_mut!(ANTIDIAG_BB_STORAGE)
-                .cast::<[Bitboard; SQUARE_NB]>()
-                .write(antidiag);
-        }
 
         // Heavy tables
         let mut between = [[0u64; SQUARE_NB]; SQUARE_NB];
@@ -598,19 +566,15 @@ pub fn ray_pass_bb(s1: Square, s2: Square) -> Bitboard {
 /// Full diagonal through the square, including the square itself.
 #[inline(always)]
 pub fn diag_bb(s: Square) -> Bitboard {
-    ensure_initialized();
-    // SAFETY: init() initializes this immutable table before game logic starts.
-    unsafe { (*core::ptr::addr_of!(DIAG_BB_STORAGE).cast::<[Bitboard; SQUARE_NB]>())[s as usize] }
+    let magic = &get_dual_magics().0[s as usize];
+    magic.mask_diag | magic.square
 }
 
 /// Full antidiagonal through the square, including the square itself.
 #[inline(always)]
 pub fn antidiag_bb(s: Square) -> Bitboard {
-    ensure_initialized();
-    // SAFETY: init() initializes this immutable table before game logic starts.
-    unsafe {
-        (*core::ptr::addr_of!(ANTIDIAG_BB_STORAGE).cast::<[Bitboard; SQUARE_NB]>())[s as usize]
-    }
+    let magic = &get_dual_magics().0[s as usize];
+    magic.mask_antidiag | magic.square
 }
 
 /// Compile-time-friendly population count, matching C++ `constexpr_popcount`.
@@ -684,74 +648,69 @@ pub fn attacks_bb_queen(sq: Square, occ: Bitboard) -> Bitboard {
     bishop | rook
 }
 
-/// Reads the rank attacks of a `DualMagic` entry: C++
-/// `rankAttacksLookup[(occupied >> (shift + 1)) & 0x3f] << shift`.
+/// Look up the rank attacks using just the six inner occupancy bits.
 #[inline(always)]
-fn rank_attacks_of(magic: &DualMagic, occupied: Bitboard) -> Bitboard {
-    let row = magic.rank_attacks[((occupied >> (magic.shift + 1)) & 0x3f) as usize];
-    Bitboard::from(row) << magic.shift
+fn rank_attacks_of(sq: usize, occupied: Bitboard) -> Bitboard {
+    let shift = sq & 56;
+    let occ6 = ((occupied >> (shift + 1)) & 0x3f) as usize;
+    Bitboard::from(RANK_ATTACKS[occ6][sq & 7]) << shift
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
 // Entirely AVX2 intrinsics on a 32-byte aligned `DualMagic` entry.
 #[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn dual_attacks(magic: &DualMagic, occupied: Bitboard) -> (Bitboard, Bitboard) {
+unsafe fn dual_attacks(magic: &DualMagic, sq: usize, occupied: Bitboard) -> (Bitboard, Bitboard) {
     use core::arch::x86_64::*;
 
-    let rank_attacks = rank_attacks_of(magic, occupied);
+    let rank_attacks = rank_attacks_of(sq, occupied);
 
-    // Byteswap within 128-bit elements (C++ `bswap` in `DualMagic::both_attacks_bb`).
+    // Reverse bytes inside each 64-bit lane.
     let bswap_mask = _mm256_set_epi8(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-        12, 13, 14, 15,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1,
+        2, 3, 4, 5, 6, 7,
     );
     let bswap = |value: __m256i| _mm256_shuffle_epi8(value, bswap_mask);
 
     // Each lane contains a mask and we follow the scalar algorithm below. The first four
     // fields are exactly the four 64-bit lanes loaded by the C++
     // `_mm256_load_si256(reinterpret_cast<const __m256i*>(this))`.
-    let mask = _mm256_load_si256((&magic.mask_file as *const Bitboard).cast::<__m256i>());
+    let mask = _mm256_load_si256((magic as *const DualMagic).cast::<__m256i>());
     let occupied_vec = _mm256_set1_epi64x(occupied as i64);
-    let r = _mm256_set1_epi64x(magic.r as i64);
-    let rr = _mm256_set1_epi64x(magic.rr as i64);
+    let r = _mm256_set1_epi64x(magic.square as i64);
+    let rr = bswap(r);
 
     let occupied_vec = _mm256_and_si256(mask, occupied_vec);
     let forward = _mm256_sub_epi64(occupied_vec, r);
     let reverse = bswap(_mm256_sub_epi64(bswap(occupied_vec), rr));
     let result = _mm256_and_si256(_mm256_xor_si256(forward, reverse), mask);
 
-    // Lane 0: rook attacks (file only); lanes 1 and 2: bishop attacks. Permuting
-    // lanes (0, 2, 1, 3) puts the antidiagonal next to the diagonal, so lane 1
-    // of the OR is the combined bishop attack (upstream 205f0052).
-    let permuted = _mm256_permute4x64_epi64::<0b11_01_10_00>(result);
-    let rook_bishop = _mm256_or_si256(result, permuted);
-    let bishop = _mm_extract_epi64::<1>(_mm256_castsi256_si128(rook_bishop)) as u64;
-    // The rook's file attack is lane 0 of `result`, read straight from it so the
-    // OR above is not on this path's critical chain (upstream 82d73d0a).
-    let rook =
-        (_mm_cvtsi128_si64(_mm256_castsi256_si128(result)) as u64).wrapping_add(rank_attacks);
-
-    // [bishop, rook]
-    (bishop, rook)
+    let diagonals = _mm256_castsi256_si128(result);
+    let bishop = _mm_or_si128(diagonals, _mm_srli_si128::<8>(diagonals));
+    let file = _mm256_extracti128_si256::<1>(result);
+    (
+        _mm_cvtsi128_si64(bishop) as u64,
+        _mm_cvtsi128_si64(file) as u64 | rank_attacks,
+    )
 }
 
 /// The scalar `DualMagic::both_attacks_bb` (C++ `#else` branch). Compiled into AVX2 test builds
 /// too, so the host's tests cover it.
 #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 #[inline(always)]
-fn dual_attacks_scalar(magic: &DualMagic, occupied: Bitboard) -> (Bitboard, Bitboard) {
-    let rank_attacks = rank_attacks_of(magic, occupied);
+fn dual_attacks_scalar(magic: &DualMagic, sq: usize, occupied: Bitboard) -> (Bitboard, Bitboard) {
+    let rank_attacks = rank_attacks_of(sq, occupied);
 
+    let rr = magic.square.swap_bytes();
     let hyperbola = |mask: Bitboard| {
         let o = occupied & mask;
-        (o.wrapping_sub(magic.r) ^ o.swap_bytes().wrapping_sub(magic.rr).swap_bytes()) & mask
+        (o.wrapping_sub(magic.square) ^ o.swap_bytes().wrapping_sub(rr).swap_bytes()) & mask
     };
 
     // [bishop, rook]
     (
         hyperbola(magic.mask_diag) | hyperbola(magic.mask_antidiag),
-        hyperbola(magic.mask_file).wrapping_add(rank_attacks),
+        hyperbola(magic.mask_file) | rank_attacks,
     )
 }
 
@@ -761,13 +720,13 @@ fn dual_attacks_for_square(sq: usize, occupied: Bitboard) -> (Bitboard, Bitboard
     // SAFETY: this function is cfg-gated on `target_feature = "avx2"` (compile time), so the AVX2
     // intrinsics are available; `init()` publishes one 32-byte aligned DualMagic entry per square
     // and the array index is bounds-checked.
-    unsafe { dual_attacks(&get_dual_magics().0[sq], occupied) }
+    unsafe { dual_attacks(&get_dual_magics().0[sq], sq, occupied) }
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
 fn dual_attacks_for_square(sq: usize, occupied: Bitboard) -> (Bitboard, Bitboard) {
-    dual_attacks_scalar(&get_dual_magics().0[sq], occupied)
+    dual_attacks_scalar(&get_dual_magics().0[sq], sq, occupied)
 }
 
 /// Returns `(bishop_attacks, rook_attacks)` for a square in a single call.
@@ -1181,10 +1140,10 @@ mod tests {
                     1 => !0,
                     _ => rng.rand::<u64>(),
                 };
-                let expected = dual_attacks_scalar(&dual_magics.0[square], occupied);
+                let expected = dual_attacks_scalar(&dual_magics.0[square], square, occupied);
                 // SAFETY: this test is cfg-gated on `target_feature = "avx2"` (compile time), so the AVX2
                 // intrinsics in `dual_attacks` are available; the entry is a valid, 32-byte aligned DualMagic.
-                let actual = unsafe { dual_attacks(&dual_magics.0[square], occupied) };
+                let actual = unsafe { dual_attacks(&dual_magics.0[square], square, occupied) };
                 assert_eq!(actual, expected, "square {square}, occupancy {occupied:#x}");
             }
         }

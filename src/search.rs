@@ -88,7 +88,7 @@ unsafe fn div_pos(x: i32, d: i32) -> i32 {
 #[inline(always)]
 fn lmr_divisor(depth: i32) -> i32 {
     let d = min(depth, 16);
-    3000 + 7 * (d - 8) * (d - 8)
+    2989 + 6 * (d - 9) * (d - 8)
 }
 
 // Value constants
@@ -592,11 +592,11 @@ impl Worker {
             }
         }
 
-        // captureHistory.fill(-742)
+        // captureHistory.fill(-731)
         for piece in &mut *self.capture_history {
             for to in piece {
                 for captured in to {
-                    captured.set(-742);
+                    captured.set(-731);
                 }
             }
         }
@@ -604,17 +604,17 @@ impl Worker {
         // Clear the shared pawn and correction histories for this worker's range.
         // C++:
         //   sharedHistory.correctionHistory.clear_range(-5,    numaThreadIdx, numaTotal);
-        //   sharedHistory.pawnHistory.clear_range(-1338, numaThreadIdx, numaTotal);
+        //   sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
         // No lock is taken here: ThreadPool::clear() already holds the pool lock.
         self.shared_state.shared_histories.clear_range(
             -5,
-            -1338,
+            -1292,
             self.numa_thread_idx,
             self.numa_total.max(1),
         );
 
-        // ttMoveHistory = 0
-        self.tt_move_history.set(0);
+        // ttMoveHistory = -40
+        self.tt_move_history.set(-40);
 
         // continuationCorrectionHistory.fill(5)
         for piece1 in &*self.continuation_correction_history {
@@ -627,16 +627,16 @@ impl Worker {
             }
         }
 
-        // continuationHistory[inCheck][c].fill(-586)
+        // continuationHistory[inCheck][c].fill(-553)
         // This constant-size history is shared by the workers in one NUMA
         // node, so only that node's worker 0 may initialize it.
         if self.numa_thread_idx == 0 {
             self.shared_state
                 .shared_histories
-                .fill_continuation_history(-586);
+                .fill_continuation_history(-553);
         }
 
-        // lowPlyHistory.fill(102) - this is done in iterative_deepening
+        // lowPlyHistory.fill(105) - this is done in iterative_deepening
 
         // Clear refresh table with networks
         self.refresh_table.clear(&self.network_snapshot);
@@ -1142,7 +1142,7 @@ impl Worker {
         // Initialize low ply history
         for ply in &mut *self.low_ply_history {
             for entry in ply {
-                entry.set(102);
+                entry.set(105);
             }
         }
 
@@ -1150,7 +1150,7 @@ impl Worker {
         for hist in &mut *self.main_history {
             for entry in hist {
                 let val = entry.get() as i32;
-                entry.set((val * 729 / 1024) as i16);
+                entry.set((val * 720 / 1024) as i16);
             }
         }
 
@@ -1230,7 +1230,7 @@ impl Worker {
                 // Reset aspiration window
                 delta = 5
                     + (self.thread_idx % 8) as i32
-                    + self.root_moves[pv_idx].mean_squared_score.abs() / 10193;
+                    + self.root_moves[pv_idx].mean_squared_score.abs() / 11172;
                 let avg = self.root_moves[pv_idx].average_score;
                 alpha = max(avg - delta, -VALUE_INFINITE);
                 beta = min(avg + delta, VALUE_INFINITE);
@@ -1321,7 +1321,7 @@ impl Worker {
                         break;
                     }
 
-                    delta += 47 * delta / 128;
+                    delta += 49 * delta / 128;
                 }
 
                 // Gradually increase depth after reduced depth search
@@ -1833,7 +1833,7 @@ impl Worker {
                     if tt_data.mv.is_ok() && tt_data.value >= beta {
                         // Bonus for a quiet ttMove that fails high
                         if !tt_capture {
-                            self.update_quiet_histories(pos, ss, tt_data.mv, 131 * depth);
+                            self.update_quiet_histories(pos, ss, tt_data.mv, 142 * depth);
                         }
 
                         // Extra penalty for early quiet moves of the previous ply
@@ -1845,7 +1845,7 @@ impl Worker {
                                 ss.offset(-1),
                                 pos.piece_on(prev_sq),
                                 prev_sq,
-                                -2210,
+                                -2240,
                             );
                         }
                     }
@@ -1998,13 +1998,13 @@ impl Worker {
                     && !prior_capture
                 {
                     let eval_diff =
-                        (-((*ss.offset(-1)).static_eval + (*ss).static_eval)).clamp(-189, 194) + 60;
+                        (-((*ss.offset(-1)).static_eval + (*ss).static_eval)).clamp(-191, 177) + 60;
                     // SAFETY: !us is 0 or 1, raw() is u16 (0-65535)
                     {
                         self.main_history
                             .get_unchecked_mut(!us as usize)
                             .get_unchecked_mut((*ss.offset(-1)).current_move.raw() as usize)
-                            .update(eval_diff * 11);
+                            .update(eval_diff * 10);
                     }
 
                     if !tt_hit
@@ -2018,16 +2018,16 @@ impl Worker {
                                 .pawn_entry(pos)
                                 .get_unchecked(pos.piece_on(prev_sq) as usize)
                                 .get_unchecked(prev_sq as usize)
-                                .update(eval_diff * 13);
+                                .update(eval_diff * 14);
                         }
                     }
                 }
 
                 // Skip when in check (C++ skips via goto moves_loop)
-                // Matches C++ search.cpp: allNode && eval < alpha - 342 * depth && !seekMate
+                // Matches C++ search.cpp: allNode && eval < alpha - 339 * depth && !seekMate
                 // Step 8. Razoring
                 // If eval is really low, skip search entirely and return the qsearch value
-                if all_node && eval < alpha - 342 * depth && !seek_mate {
+                if all_node && eval < alpha - 339 * depth && !seek_mate {
                     return self.qsearch::<NonPV>(pos, ss, alpha, beta);
                 }
 
@@ -2041,35 +2041,35 @@ impl Worker {
                     && !is_win(eval)
                     && depth < if seek_mate { 6 } else { 19 }
                 {
-                    let mut futility_mult = min(45 + depth * 4, 85);
+                    let mut futility_mult = min(45 + depth * 4, 87);
                     futility_mult -= 20 * !(*ss).tt_hit as i32;
 
                     let futility_margin = futility_mult * depth
-                        - (2789 * improving as i32 + 335 * opponent_worsening as i32)
+                        - (2790 * improving as i32 + 316 * opponent_worsening as i32)
                             * futility_mult
                             / 1024
-                        + correction_value.abs() / 198435;
+                        + correction_value.abs() / 187260;
 
                     if eval - futility_margin >= beta {
-                        return (661 * beta + 363 * eval) / 1024;
+                        return (702 * beta + 322 * eval) / 1024;
                     }
                 }
 
                 // Step 10. Null move search with verification search
                 if cut_node
                     && (*ss).static_eval + 50 * (*ss).prior_nmp_fail_high
-                        >= beta - 13 * depth - 47 * improving as i32 + 365
+                        >= beta - 13 * depth - 46 * improving as i32 + 390
                     && excluded_move == Move::none()
                     && pos.non_pawn_material_of(us) > 0
                     && (*ss).ply >= self.nmp_min_ply.load(Ordering::Relaxed) as i32
-                    && beta >= -2000
+                    && beta >= -2028
                 {
                     debug_assert!((*ss.offset(-1)).current_move != Move::null());
 
                     // Null move dynamic reduction based on depth
                     // Odd threads reduce one ply less
                     let mut reduction =
-                        7 + depth / 3 + (((*ss).static_eval - beta) / 256).clamp(0, (*ss).ply / 2)
+                        7 + depth / 3 + (((*ss).static_eval - beta) / 261).clamp(0, (*ss).ply / 2)
                             - (self.thread_idx & 1) as i32;
                     reduction -= seek_mate as i32 * reduction / 2;
 
@@ -2126,7 +2126,7 @@ impl Worker {
                 // Step 12. ProbCut
                 // If we have a good enough capture (or queen promotion) and a reduced search
                 // returns a value much above beta, we can (almost) safely prune the previous move.
-                prob_cut_beta = beta + 241 - 64 * improving as i32;
+                prob_cut_beta = beta + 242 - 66 * improving as i32;
                 if depth >= 3
                     && !is_decisive(beta)
                     && !(is_valid(tt_data.value) && tt_data.value < prob_cut_beta)
@@ -2200,7 +2200,7 @@ impl Worker {
             }
 
             // Step 13. A small ProbCut idea
-            prob_cut_beta = beta + 428;
+            prob_cut_beta = beta + 404;
             if (tt_data.bound & Bound::LOWER) != Bound::NONE
                 && tt_data.depth >= depth - 4
                 && tt_data.value >= prob_cut_beta
@@ -2300,12 +2300,12 @@ impl Worker {
 
                 // Decrease reduction for PvNodes
                 if pv_node {
-                    r -= 512;
+                    r -= 532;
                 }
 
                 // Increase reduction for ttPv nodes
                 if (*ss).tt_pv {
-                    r += 929;
+                    r += 958;
                 }
 
                 // Step 15. Pruning at shallow depths.
@@ -2334,9 +2334,9 @@ impl Worker {
                         if !gives_check && lmr_depth < 8 {
                             let futility_value = (*ss).static_eval
                                 + 234
-                                + 247 * lmr_depth
+                                + 238 * lmr_depth
                                 + piece_value(captured_piece)
-                                + 134 * capt_hist.get() as i32 / 1024;
+                                + 117 * capt_hist.get() as i32 / 1024;
 
                             if futility_value <= alpha {
                                 continue;
@@ -2345,7 +2345,7 @@ impl Worker {
 
                         // SEE based pruning for captures and checks
                         // Avoid pruning sacrifices of our last piece for stalemate
-                        let margin = 177 * depth + capt_hist.get() as i32 * 34 / 1024;
+                        let margin = 173 * depth + capt_hist.get() as i32 * 33 / 1024;
                         if (alpha >= VALUE_DRAW
                             || pos.non_pawn_material_of(us) != piece_value(moved_piece))
                             && !pos.see_ge(move_, -margin)
@@ -2355,25 +2355,28 @@ impl Worker {
                     } else if !(*ss).follow_pv || !pv_node {
                         // SAFETY: cont_hist has 6 elements (0-5 valid), piece is 0-15, square is 0-63
                         let history = {
-                            (*cont_hist.get_unchecked(0))
+                            (961 * (*cont_hist.get_unchecked(0))
                                 .get_unchecked(moved_piece as usize)
                                 .get_unchecked(move_.to_sq() as usize)
                                 .get() as i32
-                                + (*cont_hist.get_unchecked(1))
-                                    .get_unchecked(moved_piece as usize)
-                                    .get_unchecked(move_.to_sq() as usize)
-                                    .get() as i32
-                                + self
-                                    .shared_state
-                                    .shared_histories
-                                    .pawn_entry(pos)
-                                    .get_unchecked(moved_piece as usize)
-                                    .get_unchecked(move_.to_sq() as usize)
-                                    .get() as i32
+                                + 923
+                                    * (*cont_hist.get_unchecked(1))
+                                        .get_unchecked(moved_piece as usize)
+                                        .get_unchecked(move_.to_sq() as usize)
+                                        .get() as i32
+                                + 1012
+                                    * self
+                                        .shared_state
+                                        .shared_histories
+                                        .pawn_entry(pos)
+                                        .get_unchecked(moved_piece as usize)
+                                        .get_unchecked(move_.to_sq() as usize)
+                                        .get() as i32)
+                                / 1024
                         };
 
                         // Continuation history based pruning
-                        if history < -4136 * depth {
+                        if history < -4346 * depth {
                             continue;
                         }
 
@@ -2387,15 +2390,15 @@ impl Worker {
                                 / 32
                         };
                         // (*Scaler): Generally, lower divisors scale well
-                        // div_pos: lmr_divisor(depth) is at least 3000 for depth >= 1 (min(depth, 16)
-                        // keeps (d - 8)^2 small, and depth > 0 in the move loop).
+                        // div_pos: lmr_divisor(depth) is at least 2989 for depth >= 1 (min(depth, 16)
+                        // keeps the quadratic small, and depth > 0 in the move loop).
                         let adjusted_lmr_depth =
                             lmr_depth + div_pos(history + history_boost, lmr_divisor(depth));
 
                         let futility_value = (*ss).static_eval
-                            + 119 * adjusted_lmr_depth
-                            + 90 * ((*ss).static_eval > alpha) as i32
-                            + 164;
+                            + 112 * adjusted_lmr_depth
+                            + 86 * ((*ss).static_eval > alpha) as i32
+                            + 152;
 
                         // Futility pruning: parent node
                         // (*Scaler): Generally, more frequent futility pruning scales well
@@ -2409,7 +2412,7 @@ impl Worker {
                         let adjusted_lmr_depth = max(adjusted_lmr_depth, 0);
 
                         // Prune moves with negative SEE
-                        if !pos.see_ge(move_, -23 * adjusted_lmr_depth * adjusted_lmr_depth) {
+                        if !pos.see_ge(move_, -25 * adjusted_lmr_depth * adjusted_lmr_depth) {
                             continue;
                         }
                     }
@@ -2438,8 +2441,8 @@ impl Worker {
                     && !is_shuffling(move_, ss, pos)
                     && !seek_mate
                 {
-                    let singular_beta =
-                        tt_data.value - (59 + 66 * ((*ss).tt_pv && !pv_node) as i32) * depth / 63;
+                    let singular_beta = tt_data.value
+                        - (947 * depth + 970 * ((*ss).tt_pv && !pv_node) as i32 * depth) / 1024;
                     let singular_depth = new_depth / 2;
 
                     (*ss).excluded_move = move_;
@@ -2454,17 +2457,17 @@ impl Worker {
                     (*ss).excluded_move = Move::none();
 
                     if value < singular_beta {
-                        let corr_val_adj = correction_value.abs() / 198368;
+                        let corr_val_adj = correction_value.abs() / 201447;
                         let tt_move_history = self.tt_move_history;
-                        let double_margin = -2 + 204 * pv_node as i32
-                            - 152 * !tt_capture as i32
+                        let double_margin = -2 + 191 * pv_node as i32
+                            - 161 * !tt_capture as i32
                             - corr_val_adj
-                            - 1175 * tt_move_history.get() as i32 / 114178
-                            - ((*ss).ply > self.root_depth) as i32 * 38;
-                        let triple_margin = 70 + 279 * pv_node as i32 - 188 * !tt_capture as i32
-                            + 81 * (*ss).tt_pv as i32
+                            - 383 * tt_move_history.get() as i32 / 32768
+                            - ((*ss).ply > self.root_depth) as i32 * 37;
+                        let triple_margin = 70 + 267 * pv_node as i32 - 198 * !tt_capture as i32
+                            + 79 * (*ss).tt_pv as i32
                             - corr_val_adj
-                            - ((*ss).ply > self.root_depth) as i32 * 43;
+                            - ((*ss).ply > self.root_depth) as i32 * 42;
 
                         extension = 1
                             + (value < singular_beta - double_margin) as i32
@@ -2481,12 +2484,12 @@ impl Worker {
                         // singular (multiple moves fail high), and we can prune the whole
                         // subtree by returning a softbound.
                         // Penalty to TT move history on MultiCut
-                        self.tt_move_history.update(-421 - 110 * depth);
+                        self.tt_move_history.update(-396 - 102 * depth);
 
                         if !(*ss).in_check && value > (*ss).static_eval {
-                            let bonus = ((value - (*ss).static_eval) * 664 / 1024)
+                            let bonus = ((value - (*ss).static_eval) * 704 / 1024)
                                 .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                            self.update_correction_history(pos, ss, bonus);
+                            self.update_correction_history(pos, ss, 1098 * bonus / 1024);
                         }
 
                         return value;
@@ -2519,63 +2522,65 @@ impl Worker {
 
                 // Decrease reduction for PvNodes
                 if (*ss).tt_pv {
-                    r -= 3023
-                        + pv_node as i32 * 1004
-                        + (tt_data.value > alpha) as i32 * 885
-                        + (tt_data.depth >= depth) as i32 * (816 + cut_node as i32 * 940);
+                    r -= 3188
+                        + pv_node as i32 * 986
+                        + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
+                        + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
                 }
 
-                r += 697; // Base reduction offset to compensate for other tweaks
-                r -= move_count * 65;
-                r -= correction_value.abs() / 26310;
+                r += 696; // Base reduction offset to compensate for other tweaks
+                r -= move_count * 70;
+                r -= correction_value.abs() / 25622;
 
                 // Increase reduction for cut nodes
                 if cut_node {
-                    r += 4026 + 933 * (tt_data.mv == Move::none()) as i32;
+                    r += 4267 + 1031 * (tt_data.mv == Move::none()) as i32;
                 }
 
                 // Increase reduction if ttMove is a capture
                 if tt_capture {
-                    r += 1079;
+                    r += 1057;
                 }
 
                 // Increase reduction if next ply has a lot of fail high
                 if (*ss.offset(1)).cutoff_cnt > 1 {
-                    r += 264
-                        + 1095 * ((*ss.offset(1)).cutoff_cnt > 2) as i32
-                        + 1138 * all_node as i32;
+                    r += 257
+                        + 1061 * ((*ss.offset(1)).cutoff_cnt > 2) as i32
+                        + 1154 * all_node as i32;
                 }
                 // For first picked move (ttMove) reduce reduction
                 else if move_ == tt_data.mv {
-                    r -= 2179;
+                    r -= 1909;
                 }
 
                 if capture {
                     // SAFETY: moved_piece is Piece (0-15), to_sq is Square (0-63), piece_type is PieceType (0-7)
                     (*ss).stat_score = {
-                        873 * piece_value(pos.captured_piece()) as i32 / 128
-                            + (**self
-                                .capture_history
-                                .get_unchecked(moved_piece as usize)
-                                .get_unchecked(move_.to_sq() as usize)
-                                .get_unchecked(piece_type(pos.captured_piece()) as usize))
-                                as i32
+                        (973 * piece_value(pos.captured_piece())
+                            + 124
+                                * (**self
+                                    .capture_history
+                                    .get_unchecked(moved_piece as usize)
+                                    .get_unchecked(move_.to_sq() as usize)
+                                    .get_unchecked(piece_type(pos.captured_piece()) as usize))
+                                    as i32)
+                            / 128
                     };
                 } else {
                     // SAFETY: us is 0 or 1, raw() is u16, moved_piece is Piece, to_sq is Square
                     (*ss).stat_score = {
-                        (2252
+                        (2236
                             * self
                                 .main_history
                                 .get_unchecked(us as usize)
                                 .get_unchecked(move_.raw() as usize)
                                 .get() as i32
-                            + 1126
+                            + 1160
                                 * (*cont_hist.get_unchecked(0))
                                     .get_unchecked(moved_piece as usize)
                                     .get_unchecked(move_.to_sq() as usize)
                                     .get() as i32
-                            + 1093
+                            + 1082
                                 * (*cont_hist.get_unchecked(1))
                                     .get_unchecked(moved_piece as usize)
                                     .get_unchecked(move_.to_sq() as usize)
@@ -2585,7 +2590,7 @@ impl Worker {
                 }
 
                 // Decrease/increase reduction for moves with a good/bad history
-                r -= (*ss).stat_score * 439 / 4096;
+                r -= (*ss).stat_score * 429 / 4096;
 
                 // Reduce less aggressively in loose alpha windows.
                 if !capture && !is_decisive(alpha) {
@@ -2595,8 +2600,8 @@ impl Worker {
                 // Scale up reductions for expected ALL nodes
                 if all_node {
                     // div_pos: depth >= 1 here (the node is past the depth <= 0 qsearch dive), so
-                    // the divisor is at least 524.
-                    r += div_pos(r * 276, 256 * depth + 268);
+                    // the divisor is at least 542.
+                    r += div_pos(r * 268, 256 * depth + 286);
                 }
 
                 // When seeking a mate, reduce non-checking moves more and checking moves less.
@@ -2625,7 +2630,7 @@ impl Worker {
                         // Adjust full-depth search based on LMR results
                         // Adjust full-depth search based on LMR results - if the result was
                         // good enough search deeper, if it was bad enough search shallower.
-                        let do_deeper_search = d < new_depth && value > best_value + 53;
+                        let do_deeper_search = d < new_depth && value > best_value + 58;
                         let do_shallower_search = value < best_value + 8;
 
                         new_depth += do_deeper_search as i32 - do_shallower_search as i32;
@@ -2641,14 +2646,14 @@ impl Worker {
                             );
                         }
 
-                        self.update_continuation_histories(ss, moved_piece, move_.to_sq(), 1334);
+                        self.update_continuation_histories(ss, moved_piece, move_.to_sq(), 1305);
                     }
                 }
                 // Step 19. Full-depth search when LMR is skipped
                 else if !pv_node || move_count > 1 {
                     // Increase reduction if ttMove is not present
                     if tt_data.mv == Move::none() {
-                        r += 1127;
+                        r += 1244;
                     }
 
                     value = -self.search::<NonPV>(
@@ -2656,7 +2661,7 @@ impl Worker {
                         ss.offset(1),
                         -(alpha + 1),
                         -alpha,
-                        new_depth - (r > 5234) as i32 - (r > 5487 && new_depth > 2) as i32,
+                        new_depth - (r > 5114) as i32 - (r > 5309 && new_depth > 2) as i32,
                         !cut_node,
                     );
                 }
@@ -2669,14 +2674,15 @@ impl Worker {
                     (*ss.offset(1)).pv = pv_ptr;
                     (*(*ss.offset(1)).pv) = Move::none();
 
-                    // Extend move from transposition table if we are about to dive into qsearch.
+                    // Extend one-move PVs and TT moves that would dive into qsearch.
                     // Decisive score handling improves mate finding and retrograde analysis.
                     // See: https://github.com/official-stockfish/Stockfish/pull/6386
-                    if move_ == tt_data.mv
-                        && ((is_valid(tt_data.value)
-                            && is_decisive(tt_data.value)
-                            && tt_data.depth > 0)
-                            || tt_data.depth > 1)
+                    if (root_node && self.root_depth >= 2)
+                        || (move_ == tt_data.mv
+                            && ((is_valid(tt_data.value)
+                                && is_decisive(tt_data.value)
+                                && tt_data.depth > 0)
+                                || tt_data.depth > 1))
                     {
                         new_depth = max(new_depth, 1);
                     }
@@ -2868,31 +2874,31 @@ impl Worker {
                 );
                 if !pv_node {
                     self.tt_move_history
-                        .update(if best_move == tt_data.mv { 918 } else { -747 });
+                        .update(if best_move == tt_data.mv { 948 } else { -786 });
                 }
             } else if !prior_capture && let Some(prev_sq) = prev_sq {
-                let mut bonus_scale = -241;
-                bonus_scale -= (*ss.offset(-1)).stat_score / 98;
-                bonus_scale += min(59 * depth, 420);
-                bonus_scale += 186 * ((*ss.offset(-1)).move_count > 9) as i32;
+                let mut bonus_scale = -235;
+                bonus_scale -= (*ss.offset(-1)).stat_score / 109;
+                bonus_scale += min(59 * depth, 431);
+                bonus_scale += 200 * ((*ss.offset(-1)).move_count > 8) as i32;
                 bonus_scale +=
-                    142 * (!(*ss).in_check && best_value <= (*ss).static_eval - 106) as i32;
-                bonus_scale += 159
+                    152 * (!(*ss).in_check && best_value <= (*ss).static_eval - 111) as i32;
+                bonus_scale += 153
                     * (!(*ss.offset(-1)).in_check
-                        && best_value <= -(*ss.offset(-1)).static_eval - 68)
+                        && best_value <= -(*ss.offset(-1)).static_eval - 64)
                         as i32;
 
                 bonus_scale = max(bonus_scale, 0);
 
                 // scaledBonus ranges from 0 to roughly 2.3M, overflows happen for
                 // multipliers larger than 900
-                let scaled_bonus = min(150 * depth - 85, 1337) * bonus_scale;
+                let scaled_bonus = min(148 * depth - 83, 1217) * bonus_scale;
 
                 self.update_continuation_histories(
                     ss.offset(-1),
                     pos.piece_on(prev_sq),
                     prev_sq,
-                    scaled_bonus * 263 / 16384,
+                    scaled_bonus * 286 / 16384,
                 );
 
                 // SAFETY: !us is 0 or 1, raw() is u16 (0-65535)
@@ -2900,7 +2906,7 @@ impl Worker {
                     self.main_history
                         .get_unchecked_mut(!us as usize)
                         .get_unchecked_mut((*ss.offset(-1)).current_move.raw() as usize)
-                        .update(scaled_bonus * 215 / 32768);
+                        .update(scaled_bonus * 212 / 32768);
                 }
 
                 if piece_type(pos.piece_on(prev_sq)) != PieceType::Pawn
@@ -2913,7 +2919,7 @@ impl Worker {
                             .pawn_entry(pos)
                             .get_unchecked(pos.piece_on(prev_sq) as usize)
                             .get_unchecked(prev_sq as usize)
-                            .update(scaled_bonus * 324 / 8192);
+                            .update(scaled_bonus * 329 / 8192);
                     }
                 }
             } else if let Some(prev_sq) = prev_sq {
@@ -2928,7 +2934,7 @@ impl Worker {
                         .get_unchecked_mut(pos.piece_on(prev_sq) as usize)
                         .get_unchecked_mut(prev_sq as usize)
                         .get_unchecked_mut(piece_type(captured_piece) as usize)
-                        .update(892);
+                        .update(847);
                 }
             }
 
@@ -2974,10 +2980,10 @@ impl Worker {
             {
                 let bonus = ((best_value - (*ss).static_eval)
                     * depth
-                    * (if best_move != Move::none() { 12 } else { 18 })
+                    * (if best_move != Move::none() { 12 } else { 19 })
                     / 128)
                     .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                self.update_correction_history(pos, ss, 1061 * bonus / 1024);
+                self.update_correction_history(pos, ss, 1057 * bonus / 1024);
             }
 
             debug_assert!(best_value > -VALUE_INFINITE && best_value < VALUE_INFINITE);
@@ -3125,7 +3131,7 @@ impl Worker {
                 // Stand pat
                 if best_value >= beta {
                     debug_assert!(!is_decisive(best_value));
-                    best_value = (441 * best_value + 583 * beta) / 1024;
+                    best_value = (478 * best_value + 546 * beta) / 1024;
 
                     if !(*ss).tt_hit {
                         tt_writer.write(
@@ -3146,7 +3152,7 @@ impl Worker {
                     alpha = best_value;
                 }
 
-                futility_base = (*ss).static_eval + 306;
+                futility_base = (*ss).static_eval + 316;
             }
 
             // qsearch uses a single continuation-history element
@@ -3280,7 +3286,7 @@ impl Worker {
             }
 
             if !is_decisive(best_value) && best_value > beta {
-                best_value = (462 * best_value + 562 * beta) / 1024;
+                best_value = (482 * best_value + 542 * beta) / 1024;
             }
 
             // Write to transposition table
@@ -3445,7 +3451,7 @@ impl Worker {
 
     // Reduction calculation
     fn reduction(&self, improving: bool, depth: Depth, move_count: i32) -> i32 {
-        // C++: reductionScale + !i * reductionScale * 197 / 512 + 948
+        // C++: reductionScale + !i * reductionScale * 193 / 512 + 961
         // The reductions table has MAX_MOVES (256) entries, clamp to valid indices.
         // Callers (LMR in `search`, depth > 0) pass depth >= 0 and move_count >= 1.
         debug_assert!(depth >= 0 && move_count >= 0);
@@ -3454,7 +3460,7 @@ impl Worker {
             *REDUCTIONS.get_unchecked(depth.min(255) as usize)
                 * *REDUCTIONS.get_unchecked(move_count.min(255) as usize)
         };
-        reduction_scale + !improving as i32 * reduction_scale * 197 / 512 + 948
+        reduction_scale + !improving as i32 * reduction_scale * 193 / 512 + 961
     }
 
     // Evaluate position
@@ -3502,8 +3508,8 @@ impl Worker {
                 .non_pawn_black
                 .get() as i32;
 
-            // Add 2-, 4- and 6-ply continuation correction history terms (weights 7885, 7885, 6307);
-            // when there is no previous move the constant 80695 is used instead (matches C++).
+            // Add 2-, 4- and 6-ply continuation correction history terms (weights 8335, 8337, 6237);
+            // when there is no previous move the constant 76511 is used instead (matches C++).
             // Note: continuation correction history stays per-worker.
             // SAFETY: pc is Piece (0-15), sq is Square (0-63)
             let cntcv = if m.is_ok() {
@@ -3524,12 +3530,12 @@ impl Worker {
                     .get_unchecked(pc)
                     .get_unchecked(sq)
                     .get() as i32;
-                7885 * (cnt2 + cnt4) + 6307 * cnt6
+                8335 * cnt2 + 8337 * cnt4 + 6237 * cnt6
             } else {
-                80695
+                76511
             };
 
-            13806 * pcv + 9512 * micv + 11615 * (wnpcv + bnpcv) + cntcv
+            14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv
         }
     }
 
@@ -3545,7 +3551,7 @@ impl Worker {
             let m = (*ss.offset(-1)).current_move;
             let shared = &self.shared_state.shared_histories;
 
-            const NON_PAWN_WEIGHT: i32 = 186;
+            const NON_PAWN_WEIGHT: i32 = 179;
 
             // Use shared correction histories with atomic updates
             let queens_exist = usize::from(pos.pieces_pt::<{ PieceType::Queen as u8 }>() != 0);
@@ -3553,7 +3559,7 @@ impl Worker {
             shared
                 .minor_piece_correction_entry(pos)
                 .minor
-                .update(bonus * 150 / 128);
+                .update(bonus * 144 / 128);
             shared
                 .nonpawn_correction_entry_white(pos)
                 .non_pawn_white
@@ -3573,7 +3579,7 @@ impl Worker {
                 )
                 .get_unchecked(pc)
                 .get_unchecked(sq)
-                .update(bonus * 130 / 128);
+                .update(bonus * 124 / 128);
                 self.continuation_correction_entry(
                     (*ss.offset(-4)).continuation_correction_history,
                 )
@@ -3585,7 +3591,7 @@ impl Worker {
                 )
                 .get_unchecked(pc)
                 .get_unchecked(sq)
-                .update(bonus * 35 / 128);
+                .update(bonus * 32 / 128);
             }
         }
     }
@@ -3616,14 +3622,14 @@ impl Worker {
                 self.low_ply_history
                     .get_unchecked_mut((*ss).ply as usize)
                     .get_unchecked_mut(mv.raw() as usize)
-                    .update(bonus * 712 / 1024);
+                    .update(bonus * 734 / 1024);
             }
 
             self.update_continuation_histories(
                 ss,
                 pos.moved_piece(mv),
                 mv.to_sq(),
-                bonus * 750 / 1024,
+                bonus * 795 / 1024,
             );
 
             // SAFETY: piece is 0-15, square is 0-63
@@ -3633,7 +3639,7 @@ impl Worker {
                     .pawn_entry(pos)
                     .get_unchecked(pos.moved_piece(mv) as usize)
                     .get_unchecked(mv.to_sq() as usize)
-                    .update(bonus * if bonus > -4 { 1104 } else { 459 } / 1024);
+                    .update(bonus * if bonus > -5 { 1056 } else { 423 } / 1024);
             }
         }
     }
@@ -3655,10 +3661,10 @@ impl Worker {
         // outlive the stack; pc < 16 and to < 64. Atomic history updates use shared references.
         unsafe {
             const CONTHIST_BONUSES: [(usize, i32); 5] =
-                [(1, 520), (2, 390), (3, 145), (4, 251), (6, 209)];
+                [(1, 511), (2, 345), (3, 151), (4, 257), (6, 203)];
 
             // Multipliers for positive history consistency
-            const CMHC_MULTIPLIERS: [i32; 6] = [94, 103, 110, 106, 119, 126];
+            const CMHC_MULTIPLIERS: [i32; 6] = [95, 98, 113, 108, 123, 119];
             let mut positive_count: usize = 0;
 
             for &(i, weight) in &CONTHIST_BONUSES {
@@ -3701,9 +3707,9 @@ impl Worker {
             let moved_piece = pos.moved_piece(best_move);
             let captured_piece: PieceType;
 
-            let mut bonus = min(133 * depth - 81, 1487)
-                + 364 * (best_move == tt_move) as i32
-                + (*ss.offset(-1)).stat_score / 28;
+            let mut bonus = min(133 * depth - 85, 1379)
+                + 378 * (best_move == tt_move) as i32
+                + 38 * (*ss.offset(-1)).stat_score / 1024;
             let malus = min(968 * depth - 235, 2244);
 
             // Important: don't remove the cast to a 64-bit number, else the
@@ -3714,12 +3720,12 @@ impl Worker {
                 / 256) as i32;
 
             if !pos.capture_stage(best_move) {
-                self.update_quiet_histories(pos, ss, best_move, bonus * 899 / 1024);
+                self.update_quiet_histories(pos, ss, best_move, bonus * 903 / 1024);
 
                 // Decrease stats for all non-best quiet moves
-                let mut actual_malus = malus * 1159 / 1024;
+                let mut actual_malus = malus * 1168 / 1024;
                 for &mv in quiets_searched.into_iter() {
-                    actual_malus = actual_malus * 921 / 1024;
+                    actual_malus = actual_malus * 922 / 1024;
                     self.update_quiet_histories(pos, ss, mv, -actual_malus);
                 }
             } else {
@@ -3730,7 +3736,7 @@ impl Worker {
                     .get_unchecked_mut(moved_piece as usize)
                     .get_unchecked_mut(best_move.to_sq() as usize)
                     .get_unchecked_mut(captured_piece as usize)
-                    .update(bonus * 1427 / 1024);
+                    .update(bonus * 1423 / 1024);
             }
 
             // Extra penalty for a quiet early move that was not a TT move in the
@@ -3743,7 +3749,7 @@ impl Worker {
                     ss.offset(-1),
                     pos.piece_on(prev_sq),
                     prev_sq,
-                    -malus * 713 / 1024,
+                    -malus * 704 / 1024,
                 );
             }
 
@@ -3756,7 +3762,7 @@ impl Worker {
                     .get_unchecked_mut(mp as usize)
                     .get_unchecked_mut(mv.to_sq() as usize)
                     .get_unchecked_mut(cp as usize)
-                    .update(-malus * 1489 / 1024);
+                    .update(-malus * 1380 / 1024);
             }
         }
     }

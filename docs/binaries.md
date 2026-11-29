@@ -7,7 +7,7 @@ Download the artifact for your platform and extract its inner ZIP. The adjacent
 | Artifact | CPU requirements |
 |---|---|
 | `stockcrab-linux-x86-64-v3` | x86-64 with AVX2 and BMI2, plus the other x86-64-v3 features |
-| `stockcrab-linux-x86-64-baseline` | x86-64 baseline, with slower scalar NNUE |
+| `stockcrab-linux-x86-64-baseline` | x86-64 baseline, with SSE2 for the first NNUE affine layer |
 | `stockcrab-windows-x86-64-v3` | x86-64-v3 on Windows |
 | `stockcrab-macos-arm64-dotprod` | Apple Silicon |
 

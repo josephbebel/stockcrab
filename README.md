@@ -10,9 +10,9 @@ Stockcrab is a derivative work of Stockfish and is distributed under the same li
 General Public License version 3 or later. All credit for the engine and its strength belongs to
 the [Stockfish developers](AUTHORS).
 
-The current reference is Stockfish `88337401b7a4d5724611cd1ac32bdacf9e778ebd` with
+The current reference is Stockfish `6d8ba9517ad9aca408bef8e10b921492d098f63e` with
 `nn-684d0e60e71d.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
-1,128,273 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
+1,664,096 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
 
 ## Quickstart
 
@@ -82,9 +82,9 @@ make build-x86-64-v3     # any x86-64 CPU with AVX2 and BMI2
 ```
 
 The binary is `target/release/stockcrab`. A plain `cargo build --release` targets baseline
-x86-64 and uses the scalar kernels, which are about ten times slower; the engine prints a
-warning when it detects this. On x86-64 the accumulator updates also use the widest instruction
-set the CPU supports at run time.
+x86-64, which uses SSE2 for the sparse input layer and scalar code for the dense affine
+layers. The engine prints a warning suggesting a faster build. On x86-64 the accumulator
+updates also use the widest instruction set the CPU supports at run time.
 
 On AArch64 the NEON kernels are always used. Apple Silicon also gets the dot-product (SDOT)
 kernels by default; on other ARMv8.2+ CPUs enable them with `--features neon-dotprod`.

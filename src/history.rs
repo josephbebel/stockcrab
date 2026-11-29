@@ -480,7 +480,7 @@ impl SharedHistories {
     /// Each thread clears its portion to minimize cross-node traffic
     /// Mirrors the two C++ calls in `Search::Worker::clear()`:
     ///     sharedHistory.correctionHistory.clear_range(-5,    numaThreadIdx, numaTotal);
-    ///     sharedHistory.pawnHistory.clear_range(-1338, numaThreadIdx, numaTotal);
+    ///     sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
     /// The fill values are parameters (as in C++) so upstream retunes are a call-site edit.
     ///
     /// Fills this thread's partition of the correction and pawn tables with `correction_value`

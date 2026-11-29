@@ -597,14 +597,6 @@ fn generate_pawn_moves<const US: bool, const TYPE: u8>(
                 rank_of(ep_sq)
             );
 
-            // An en passant capture cannot resolve a discovered check: if the double-pushed
-            // pawn (ep_sq + up) is in the evasion target, no en passant move helps, so return.
-            if TYPE == EVASIONS
-                && (target & square_bb_pub(Square::from((ep_sq as i8 + up) as u8))) != 0
-            {
-                return;
-            }
-
             let attackers = pawns_not_on7
                 & ((can_capture_right & shift(square_bb_pub(ep_sq), -up_right))
                     | (can_capture_left & shift(square_bb_pub(ep_sq), -up_left)));
