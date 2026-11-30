@@ -45,7 +45,7 @@
 //! Sending `quit` on the same line aborts the search and yields a bogus
 //! `depth 0 ... nodes 0` result, so keep stdin open until `bestmove` appears.
 //!
-//! Expectations last re-derived from C++ at upstream `6d8ba951` (network `nn-684d0e60e71d`).
+//! Expectations last re-derived from C++ at upstream `cc5e425c` (network `nn-684d0e60e71d`).
 //! Each position was searched independently with stdin kept open until `bestmove`.
 
 mod common;
@@ -146,7 +146,7 @@ fn search_bishop_retreat_best_move() {
         name: "Bishop Retreat - Best Move",
         fen: "r1b1kb1r/pppp1ppp/2n2q2/4n3/2B1P3/2N5/PPPP1PPP/R1BQK2R w KQkq - 0 1",
         depth: 10,
-        expected_move: "c3d5",
+        expected_move: "c4b3",
         expected_eval: Some(30000),
     };
     run_search_test(&test);
@@ -195,7 +195,7 @@ fn search_opening_italian_game() {
         name: "Italian Game - Common Line",
         fen: "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 0 1",
         depth: 18,
-        expected_move: "f8c5",
+        expected_move: "g8f6",
         expected_eval: Some(0), // Roughly equal
     };
     run_search_test(&test);
@@ -274,7 +274,7 @@ fn search_discovered_attack() {
         name: "Discovered Attack",
         fen: "r1bqkb1r/pppp1ppp/2n5/4p3/2BnP3/5N2/PPPP1PPP/RNBQK2R b KQkq - 0 1",
         depth: 20,
-        expected_move: "d7d5",
+        expected_move: "d8f6",
         expected_eval: Some(-100),
     };
     run_search_test(&test);
@@ -473,7 +473,7 @@ fn search_promotion_underpromotion() {
         name: "Promotion to Queen",
         fen: "8/4P3/8/2k5/8/8/8/4K3 w - - 0 1",
         depth: 25,
-        expected_move: "e1d2",
+        expected_move: "e1e2",
         expected_eval: Some(800),
     };
     run_search_test(&test);
@@ -492,7 +492,7 @@ fn search_avoid_threefold_repetition() {
         name: "Avoid Repetition when Winning",
         fen: "8/8/8/4k3/8/8/3K4/R7 w - - 0 1",
         depth: 20,
-        expected_move: "d2d3",
+        expected_move: "d2c3",
         expected_eval: Some(500),
     };
     run_search_test(&test);
@@ -530,7 +530,7 @@ fn search_pawn_structure_evaluation() {
         name: "Pawn Structure - Isolated Pawn",
         fen: "r1bqkb1r/pp1p1ppp/2n2n2/2p1p3/2P1P3/2N2N2/PP1P1PPP/R1BQKB1R w KQkq - 0 1",
         depth: 20,
-        expected_move: "d2d3",
+        expected_move: "g2g3",
         expected_eval: Some(15),
     };
     run_search_test(&test);

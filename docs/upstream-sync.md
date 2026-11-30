@@ -5,6 +5,18 @@ bench node count are pinned together in [`config/upstream.env`](../config/upstre
 The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-684d0e60e71d.nnue)
 through `scripts/fetch-net.sh`.
 
+## 2026-11-30 — `6d8ba951` to `cc5e425c`
+
+The network stays at `nn-684d0e60e71d.nnue`. The depth-13 bench at Hash 16 and
+Threads 1 matches C++ at 1,537,832 nodes. The search and Syzygy test
+expectations were regenerated using the pinned C++ build.
+
+| Upstream commit | Rust treatment |
+|---|---|
+| `eb0403f1` | Separate capture history by whether the destination square is attacked. |
+| `acfa0bb7` | Use the same threshold for every move in the scalar and AVX-512 sorters. |
+| `cc5e425c` | Increase history update depth when the best value meets or exceeds static evaluation. |
+
 ## 2026-11-29 — `88337401` to `6d8ba951`
 
 The network stays at `nn-684d0e60e71d.nnue`. The depth-13 bench at Hash 16 and

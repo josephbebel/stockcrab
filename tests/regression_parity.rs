@@ -1159,7 +1159,8 @@ fn worker_clear_uses_cpp_history_init_values() {
     // Dirty a few entries so `clear()` has something to overwrite: the test
     // fails if `clear()` skips a table.
     worker.main_history[0][0].set(1234);
-    worker.capture_history[1][2][3].set(1234);
+    worker.capture_history[1][2][0][3].set(1234);
+    worker.capture_history[1][2][1][3].set(1234);
     shared.pawn_history()[0][1][2].set(1234);
     shared.correction_history()[0].pawn[0].set(1000);
     shared.correction_history()[0].pawn[1].set(1000);
@@ -1190,11 +1191,13 @@ fn worker_clear_uses_cpp_history_init_values() {
 
     // captureHistory.fill(-731)
     for (pc, sq, pt) in [(0usize, 0usize, 0usize), (1, 2, 3), (15, 63, 7)] {
-        assert_eq!(
-            worker.capture_history[pc][sq][pt].get(),
-            -731,
-            "captureHistory[{pc}][{sq}][{pt}] should be filled with -731"
-        );
+        for attacked in 0..2 {
+            assert_eq!(
+                worker.capture_history[pc][sq][attacked][pt].get(),
+                -731,
+                "captureHistory[{pc}][{sq}][{attacked}][{pt}] should be filled with -731"
+            );
+        }
     }
 
     // continuationCorrectionHistory.fill(5)

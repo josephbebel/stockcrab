@@ -54,15 +54,6 @@ mod avx512_move_sorter {
     const _: () = assert!(core::mem::offset_of!(ExtMove, mv) == 0);
     const _: () = assert!(core::mem::offset_of!(ExtMove, value) == 4);
 
-    /// Load the Move, and the ExtMove value, into all lanes of 512-bit registers
-    #[inline(always)]
-    unsafe fn splat_extmove(m: ExtMove) -> (__m512i, __m512i) {
-        (
-            _mm512_set1_epi32(m.mv.raw() as i32),
-            _mm512_set1_epi32(m.value),
-        )
-    }
-
     pub struct MoveSorter {
         sorted_values: __m512i,
         sorted_moves: __m512i,
@@ -72,24 +63,23 @@ mod avx512_move_sorter {
         pub const MAX_ELEMENTS: usize = 16;
 
         #[inline(always)]
-        pub unsafe fn new(first: ExtMove) -> Self {
-            let (sorted_moves, mut sorted_values) = splat_extmove(first);
-            // Set the uninitialized move values to INT_MIN, so that they sort less than any other move
-            sorted_values = _mm512_mask_set1_epi32(sorted_values, !1u16, i32::MIN);
+        pub unsafe fn new() -> Self {
             Self {
-                sorted_values,
-                sorted_moves,
+                sorted_values: _mm512_set1_epi32(i32::MIN),
+                sorted_moves: _mm512_setzero_si512(),
             }
         }
 
         #[inline(always)]
         pub unsafe fn insert(&mut self, m: ExtMove) {
             debug_assert_ne!(m.value, i32::MIN);
-            let (move_value, value) = splat_extmove(m);
-            let less_than = _mm512_cmplt_epi32_mask(self.sorted_values, value);
-            // This is _kadd_mask16(less_than, -1) from the C++ source.
-            let expand = _kadd_mask16(less_than, !0u16);
-            self.sorted_values = _mm512_mask_expand_epi32(value, expand, self.sorted_values);
+            let move_value = _mm512_set1_epi32(m.mv.raw() as i32);
+            let value = _mm512_set1_epi32(m.value);
+            let below = _mm512_cmplt_epi32_mask(self.sorted_values, value);
+            let predecessors = _mm512_alignr_epi32::<15>(self.sorted_values, value);
+            self.sorted_values =
+                _mm512_mask_min_epi32(self.sorted_values, below, value, predecessors);
+            let expand = _kadd_mask16(below, !0u16);
             self.sorted_moves = _mm512_mask_expand_epi32(move_value, expand, self.sorted_moves);
         }
 
@@ -422,6 +412,11 @@ impl<'a> MovePicker<'a> {
 
         // SAFETY: capture_history is always set by both constructors (new_main and new_probcut)
         let capture_history = unsafe { self.capture_history.as_ref() };
+        let threats = if ml.is_empty() {
+            0
+        } else {
+            pos.threats_by(ALL_PIECES)
+        };
 
         for &m in ml.as_slice() {
             let to = m.to_sq();
@@ -440,15 +435,15 @@ impl<'a> MovePicker<'a> {
             );
 
             // Score based on MVV-LVA and history - exact match to C++ movepick.cpp
-            // C++: m.value = (*captureHistory)[pc][to][type_of(capturedPiece)]
-            //             + 7 * int(PieceValue[capturedPiece]);
             // Note: For en passant and non-capturing queen promos, captured = NoPiece,
             // so type_of(NoPiece) = NoPieceType and PIECE_VALUE[NoPiece] = 0
-            // SAFETY: All indices are bounded: pc (0-15), to (0-63), captured type (0-7)
+            let attacked = threats & square_bb_pub(to) != 0;
+            // SAFETY: pc is 0-15, to is 0-63, attacked is 0-1 and captured type is 0-7.
             let value = unsafe {
                 (**capture_history
                     .get_unchecked(pc as usize)
                     .get_unchecked(to as usize)
+                    .get_unchecked(attacked as usize)
                     .get_unchecked(type_of(captured) as usize)) as i32
                     + 7 * *PIECE_VALUE.get_unchecked(captured as usize)
             };
@@ -754,7 +749,7 @@ impl<'a> MovePicker<'a> {
         }
 
         let mut sorted_end = begin;
-        let mut p = begin + 1;
+        let mut p = begin;
 
         #[cfg(all(
             target_arch = "x86_64",
@@ -763,28 +758,28 @@ impl<'a> MovePicker<'a> {
         ))]
         {
             // SAFETY: avx512f and avx512dq are guaranteed by the cfg gate on this block (compile time).
-            let mut sorter = unsafe { avx512_move_sorter::MoveSorter::new(self.get_move(begin)) };
+            let mut sorter = unsafe { avx512_move_sorter::MoveSorter::new() };
 
             while p < end {
                 // SAFETY: indices begin..end have been initialized by scoring functions and are below MOVE_LIST_CAPACITY.
                 unsafe {
                     if self.get_value(p) >= limit {
-                        if sorted_end - begin + 1 >= avx512_move_sorter::MoveSorter::MAX_ELEMENTS {
+                        if sorted_end - begin >= avx512_move_sorter::MoveSorter::MAX_ELEMENTS {
                             break;
                         }
                         sorter.insert(self.get_move(p));
-                        sorted_end += 1;
                         self.set_move(p, self.get_move(sorted_end));
+                        sorted_end += 1;
                     }
                 }
                 p += 1;
             }
 
-            // SAFETY: the first sorted_end - begin + 1 entries are initialized ExtMoves.
+            // SAFETY: the first sorted_end - begin entries are initialized ExtMoves.
             unsafe {
                 sorter.write_sorted(
                     self.moves.as_mut_ptr().add(begin).cast(),
-                    sorted_end - begin + 1,
+                    sorted_end - begin,
                 );
             }
         }
@@ -794,10 +789,10 @@ impl<'a> MovePicker<'a> {
             unsafe {
                 if self.get_value(p) >= limit {
                     let tmp = self.get_move(p);
-                    sorted_end += 1;
                     self.set_move(p, self.get_move(sorted_end));
 
                     let mut q = sorted_end;
+                    sorted_end += 1;
                     while q > begin && self.get_value(q - 1) < tmp.value {
                         self.set_move(q, self.get_move(q - 1));
                         q -= 1;
@@ -975,13 +970,8 @@ mod tests {
         expected.sort_by_key(|e| core::cmp::Reverse(e.0));
 
         // SAFETY: avx512f and avx512dq are guaranteed by the cfg gate on this test (compile time).
-        let mut sorter = unsafe {
-            avx512_move_sorter::MoveSorter::new(ExtMove::with_value(
-                Move::new(expected[0].1),
-                expected[0].0,
-            ))
-        };
-        for &(value, raw) in expected.iter().skip(1).rev() {
+        let mut sorter = unsafe { avx512_move_sorter::MoveSorter::new() };
+        for &(value, raw) in expected.iter().rev() {
             // Insert in a deliberately different order from the expected sort.
             // SAFETY: avx512f and avx512dq are guaranteed by the cfg gate on this test; `sorter` was created above.
             unsafe {
@@ -1112,6 +1102,40 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "Should generate at least one capture");
+    }
+
+    #[test]
+    fn partial_sort_rejects_the_first_move_below_the_limit() {
+        let pos = Position::default();
+        let capture_history = new_capture_piece_to_history();
+        // SAFETY: the position and history outlive the picker.
+        let mut picker =
+            unsafe { MovePicker::new_probcut(&pos, Move::none(), 0, capture_history.as_ref()) };
+        // More than 16 qualifying moves exercises the scalar tail in AVX-512 builds.
+        let values = [
+            -4, 3, 7, 1, 2, 5, 6, 3, 2, 1, 5, -3, 3, 3, 2, 5, 6, 0, 9, -2, 4,
+        ];
+        let mut expected = Vec::new();
+        for (i, value) in values.into_iter().enumerate() {
+            let mv = Move::new(100 + i as u16);
+            picker.moves[i].write(ExtMove::with_value(mv, value));
+            if value >= 0 {
+                expected.push((value, mv));
+            }
+        }
+        expected.sort_by_key(|entry| core::cmp::Reverse(entry.0));
+        picker.partial_insertion_sort(0, values.len(), 0);
+        // SAFETY: every entry in this range was initialized above.
+        let actual: Vec<_> = (0..values.len())
+            .map(|i| unsafe { picker.get_move(i) })
+            .collect();
+        for (got, (value, mv)) in actual.iter().zip(expected.iter()) {
+            assert_eq!((got.value, got.mv), (*value, *mv));
+        }
+        assert!(actual[expected.len()..].iter().all(|entry| entry.value < 0));
+        let mut ids: Vec<_> = actual.iter().map(|entry| entry.mv.raw()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (100..100 + values.len() as u16).collect::<Vec<_>>());
     }
 
     #[test]

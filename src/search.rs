@@ -225,6 +225,7 @@ pub struct Stack {
     pub tt_pv: bool,
     pub tt_hit: bool,
     pub follow_pv: bool,
+    pub capture_to_attacked: bool,
     pub cutoff_cnt: i32,
     pub reduction: i32,
     pub prior_nmp_fail_high: i32,
@@ -246,6 +247,7 @@ impl Default for Stack {
             tt_pv: false,
             tt_hit: false,
             follow_pv: false,
+            capture_to_attacked: false,
             cutoff_cnt: 0,
             reduction: 0,
             prior_nmp_fail_high: 0,
@@ -269,6 +271,7 @@ impl Clone for Stack {
             tt_pv: self.tt_pv,
             tt_hit: self.tt_hit,
             follow_pv: self.follow_pv,
+            capture_to_attacked: self.capture_to_attacked,
             cutoff_cnt: self.cutoff_cnt,
             reduction: self.reduction,
             prior_nmp_fail_high: self.prior_nmp_fail_high,
@@ -595,8 +598,10 @@ impl Worker {
         // captureHistory.fill(-731)
         for piece in &mut *self.capture_history {
             for to in piece {
-                for captured in to {
-                    captured.set(-731);
+                for attacked in to {
+                    for captured in attacked {
+                        captured.set(-731);
+                    }
                 }
             }
         }
@@ -2321,12 +2326,15 @@ impl Worker {
                     let lmr_depth = new_depth - r / 1024;
 
                     if capture || gives_check {
-                        let captured_piece = pos.piece_on(move_.to_sq());
-                        // SAFETY: piece is 0-15, square is 0-63, piece_type is 0-7
+                        let to = move_.to_sq();
+                        let attacked = (pos.threats_by(ALL_PIECES) & square_bb_pub(to)) != 0;
+                        let captured_piece = pos.piece_on(to);
+                        // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
                         let capt_hist = {
                             self.capture_history
                                 .get_unchecked(moved_piece as usize)
-                                .get_unchecked(move_.to_sq() as usize)
+                                .get_unchecked(to as usize)
+                                .get_unchecked(attacked as usize)
                                 .get_unchecked(piece_type(captured_piece) as usize)
                         };
 
@@ -2554,7 +2562,7 @@ impl Worker {
                 }
 
                 if capture {
-                    // SAFETY: moved_piece is Piece (0-15), to_sq is Square (0-63), piece_type is PieceType (0-7)
+                    // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
                     (*ss).stat_score = {
                         (973 * piece_value(pos.captured_piece())
                             + 124
@@ -2562,6 +2570,7 @@ impl Worker {
                                     .capture_history
                                     .get_unchecked(moved_piece as usize)
                                     .get_unchecked(move_.to_sq() as usize)
+                                    .get_unchecked((*ss).capture_to_attacked as usize)
                                     .get_unchecked(piece_type(pos.captured_piece()) as usize))
                                     as i32)
                             / 128
@@ -2869,7 +2878,7 @@ impl Worker {
                     prev_sq,
                     &quiets_searched,
                     &captures_searched,
-                    depth,
+                    depth + (!(*ss).in_check && (*ss).static_eval <= best_value) as i32,
                     tt_data.mv,
                 );
                 if !pv_node {
@@ -2928,11 +2937,12 @@ impl Worker {
 
                 let captured_piece = pos.captured_piece();
                 debug_assert!(captured_piece != NO_PIECE);
-                // SAFETY: piece is 0-15, square is 0-63, piece_type is 0-7
+                // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
                 {
                     self.capture_history
                         .get_unchecked_mut(pos.piece_on(prev_sq) as usize)
                         .get_unchecked_mut(prev_sq as usize)
+                        .get_unchecked_mut((*ss.offset(-1)).capture_to_attacked as usize)
                         .get_unchecked_mut(piece_type(captured_piece) as usize)
                         .update(847);
                 }
@@ -3352,6 +3362,8 @@ impl Worker {
                     .get_unchecked(moved_pc as usize)
                     .get_unchecked(to) as *const _,
             );
+            (*ss).capture_to_attacked =
+                capture && pos.threats_by(ALL_PIECES) & square_bb_pub(mv.to_sq()) != 0;
         }
 
         // Increment node count for each move made
@@ -3425,6 +3437,7 @@ impl Worker {
         // the history tables, which outlive the stack.
         unsafe {
             (*ss).current_move = Move::null();
+            (*ss).capture_to_attacked = false;
             // SAFETY: indices are all 0 or NO_PIECE (valid piece index)
             (*ss).continuation_history = self
                 .continuation_history()
@@ -3705,6 +3718,7 @@ impl Worker {
         // (< 16), square (< 64) and PieceType (< 8); `ss-1` is passed on, and its reads down to ss-7 are covered by the 7 padding entries.
         unsafe {
             let moved_piece = pos.moved_piece(best_move);
+            let threats = pos.threats_by(ALL_PIECES);
             let captured_piece: PieceType;
 
             let mut bonus = min(133 * depth - 85, 1379)
@@ -3730,11 +3744,14 @@ impl Worker {
                 }
             } else {
                 // Increase stats for the best move in case it was a capture move
-                captured_piece = piece_type(pos.piece_on(best_move.to_sq()));
-                // SAFETY: moved_piece is Piece (0-15), to_sq is Square (0-63), captured_piece is PieceType (0-7)
+                let to = best_move.to_sq();
+                let attacked = threats & square_bb_pub(to) != 0;
+                captured_piece = piece_type(pos.piece_on(to));
+                // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
                 self.capture_history
                     .get_unchecked_mut(moved_piece as usize)
-                    .get_unchecked_mut(best_move.to_sq() as usize)
+                    .get_unchecked_mut(to as usize)
+                    .get_unchecked_mut(attacked as usize)
                     .get_unchecked_mut(captured_piece as usize)
                     .update(bonus * 1423 / 1024);
             }
@@ -3756,11 +3773,14 @@ impl Worker {
             // Decrease stats for all non-best capture moves
             for &mv in captures_searched {
                 let mp = pos.moved_piece(mv);
-                let cp = piece_type(pos.piece_on(mv.to_sq()));
-                // SAFETY: mp is Piece (0-15), to_sq is Square (0-63), cp is PieceType (0-7)
+                let to = mv.to_sq();
+                let cp = piece_type(pos.piece_on(to));
+                let attacked = threats & square_bb_pub(to) != 0;
+                // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
                 self.capture_history
                     .get_unchecked_mut(mp as usize)
-                    .get_unchecked_mut(mv.to_sq() as usize)
+                    .get_unchecked_mut(to as usize)
+                    .get_unchecked_mut(attacked as usize)
                     .get_unchecked_mut(cp as usize)
                     .update(-malus * 1380 / 1024);
             }

@@ -10,9 +10,9 @@ Stockcrab is a derivative work of Stockfish and is distributed under the same li
 General Public License version 3 or later. All credit for the engine and its strength belongs to
 the [Stockfish developers](AUTHORS).
 
-The current reference is Stockfish `6d8ba9517ad9aca408bef8e10b921492d098f63e` with
+The current reference is Stockfish `cc5e425ce9a2ef7b19b7a57d5394b4f5779c5a72` with
 `nn-684d0e60e71d.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
-1,664,096 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
+1,537,832 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
 
 ## Quickstart
 

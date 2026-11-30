@@ -531,8 +531,10 @@ pub type ButterflyHistory = [[StatsEntry<i16, 7183>; UINT_16_HISTORY_SIZE]; COLO
 /// Indexed by ply and m.raw() (full 16-bit move value)
 pub type LowPlyHistory = [[StatsEntry<i16, 7183>; UINT_16_HISTORY_SIZE]; LOW_PLY_HISTORY_SIZE];
 
-/// CapturePieceToHistory is addressed by a move's \[piece\]\[to\][captured piece type]
-pub type CapturePieceToHistory = [[[StatsEntry<i16, 10692>; PIECE_TYPE_NB]; SQUARE_NB]; PIECE_NB];
+/// Capture history indexed by moving piece, destination, whether it is attacked,
+/// and captured piece type.
+pub type CapturePieceToHistory =
+    [[[[StatsEntry<i16, 10692>; PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB];
 
 /// PieceToHistory is like ButterflyHistory but is addressed by a move's \[piece\]\[to\]
 /// PieceToHistory is thread-shared and uses relaxed-atomic entries so that
@@ -683,7 +685,7 @@ pub fn new_low_ply_history() -> Box<LowPlyHistory> {
 }
 
 pub fn new_capture_piece_to_history() -> Box<CapturePieceToHistory> {
-    Box::new([[[StatsEntry::new(); PIECE_TYPE_NB]; SQUARE_NB]; PIECE_NB])
+    Box::new([[[[StatsEntry::new(); PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB])
 }
 
 pub fn new_piece_to_history() -> Box<PieceToHistory> {
