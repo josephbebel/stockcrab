@@ -31,8 +31,8 @@ the `bestmove` line. A UCI chess GUI can use the built executable directly.
 
 ## Install from crates.io
 
-With Rust 1.98 or newer and a release that includes the optional `fetch-net`
-feature, install the engine and set up the network with two commands:
+With Rust 1.98 or newer, install the engine with the optional `fetch-net`
+feature and set up the network with two commands:
 
 ```bash
 cargo install stockcrab --features fetch-net
