@@ -2,8 +2,20 @@
 
 The canonical Stockfish revision, network filename, full network checksum, and
 bench node count are pinned together in [`config/upstream.env`](../config/upstream.env).
-The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-684d0e60e71d.nnue)
+The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-cffaa7088d7d.nnue)
 through `scripts/fetch-net.sh`.
+
+## 2026-12-01 — `cc5e425c` to `96b1f64e`
+
+The depth-13 bench at Hash 16 and Threads 1 matches C++ at 1,473,344 nodes.
+Evaluation, search, and Syzygy expectations were regenerated from C++.
+
+| Upstream commit | Rust treatment |
+|---|---|
+| `14708a2b` | Check the previous move's search statistics before extracting its destination for the continuation penalty. |
+| `39a2bc72` | Skip late move reduction adjustments at depth one outside PV nodes. |
+| `6808f781` | Pin `nn-cffaa7088d7d.nnue` and its full SHA-256. |
+| `96b1f64e` | Adjust the null move pruning threshold and reduce depth after a narrow fail-low. |
 
 ## 2026-11-30 — `6d8ba951` to `cc5e425c`
 

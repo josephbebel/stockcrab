@@ -10,9 +10,9 @@ Stockcrab is a derivative work of Stockfish and is distributed under the same li
 General Public License version 3 or later. All credit for the engine and its strength belongs to
 the [Stockfish developers](AUTHORS).
 
-The current reference is Stockfish `cc5e425ce9a2ef7b19b7a57d5394b4f5779c5a72` with
-`nn-684d0e60e71d.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
-1,537,832 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
+The current reference is Stockfish `96b1f64ec4b4bf725e6e5443fe99d14bac003f81` with
+`nn-cffaa7088d7d.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
+1,473,344 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
 
 ## Quickstart
 
@@ -48,20 +48,21 @@ aside before retrying.
 
 ### Manual network setup
 
-To install with manual network setup, run `cargo install stockcrab`. The NNUE
-network is distributed separately by Stockfish. Download it from
-[Stockfish's server](https://tests.stockfishchess.org/api/nn/nn-684d0e60e71d.nnue)
+The NNUE network is distributed separately by Stockfish. The instructions below
+use the network pinned by this checkout. For another release, use the URL printed
+by that binary when its network is missing. Download the pinned file from
+[Stockfish's server](https://tests.stockfishchess.org/api/nn/nn-cffaa7088d7d.nnue)
 (use `curl.exe` in place of `curl` in PowerShell):
 
 ```bash
-curl -fLO https://tests.stockfishchess.org/api/nn/nn-684d0e60e71d.nnue
+curl -fLO https://tests.stockfishchess.org/api/nn/nn-cffaa7088d7d.nnue
 ```
 
 Verify that the file's SHA-256 is
-`684d0e60e71dc6a995cc5026fa623d46b96ae52931894609e981914cf3dd3d94`,
-using `sha256sum nn-684d0e60e71d.nnue` on Linux,
-`shasum -a 256 nn-684d0e60e71d.nnue` on macOS, or
-`Get-FileHash nn-684d0e60e71d.nnue -Algorithm SHA256` in PowerShell.
+`cffaa7088d7df0b0399bab6b7cc9116f928262890d32f9d28cdfe8a118709ee4`,
+using `sha256sum nn-cffaa7088d7d.nnue` on Linux,
+`shasum -a 256 nn-cffaa7088d7d.nnue` on macOS, or
+`Get-FileHash nn-cffaa7088d7d.nnue -Algorithm SHA256` in PowerShell.
 Put the verified file next to the installed `stockcrab` executable. With Cargo's default
 install location, that is `~/.cargo/bin` on Unix or `%USERPROFILE%\.cargo\bin`
 on Windows. The engine also finds the network in its working directory, or you
@@ -127,7 +128,7 @@ positions to keep its worker and network loaded.
 From a source checkout with the network downloaded:
 
 ```bash
-cargo run --release --example analyze -- nn-684d0e60e71d.nnue \
+cargo run --release --example analyze -- nn-cffaa7088d7d.nnue \
   'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1' 10
 ```
 

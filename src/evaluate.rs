@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn test_eval_file_default_name() {
         // Matches EvalFileDefaultName in src/evaluate.h
-        assert_eq!(EVAL_FILE_DEFAULT_NAME, "nn-684d0e60e71d.nnue");
+        assert_eq!(EVAL_FILE_DEFAULT_NAME, "nn-cffaa7088d7d.nnue");
     }
 
     #[test]

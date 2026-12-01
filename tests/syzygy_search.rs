@@ -186,12 +186,12 @@ fn six_man_root_extends_the_pv_and_keeps_the_node_count() {
             fen: "5K2/5Q2/4q3/6P1/8/2p3k1/8/8 w - - 0 1",
             options: &[],
             depth: 12,
-            seldepth: "16",
+            seldepth: "15",
             score: "19999",
-            nodes: "8317",
-            tbhits: "417",
-            pv: "f7e6 g3f4 g5g6 f4f3 g6g7 f3g2 g7g8b g2f2 e6a2 f2e1 a2c2 e1f1 c2c3 f1e2 g8c4 e2f2 \
-                 c3h3 f2e1 h3e3 e1d1 c4b3",
+            nodes: "7546",
+            tbhits: "471",
+            pv: "f7e6 g3f4 g5g6 f4g3 g6g7 g3f4 g7g8r f4f3 g8g1 f3f2 e6e4 f2g1 e4e1 g1g2 e1c3 g2f1 \
+                 c3d2 f1g1 f8e7 g1f1 e7d6 f1g1 d6d5 g1f1 d5e4 f1g1 e4f3 g1f1 d2c1",
             bestmove: "bestmove f7e6 ponder g3f4",
         },
     );
@@ -207,12 +207,13 @@ fn six_man_root_prints_the_extended_pv() {
             fen: "1k5K/8/8/5B2/5Rn1/8/7p/8 b - - 0 1",
             options: &[],
             depth: 14,
-            seldepth: "15",
+            seldepth: "16",
             score: "19993",
-            nodes: "3570",
-            tbhits: "174",
-            pv: "h2h1q f5h7 h1a1 h8g8 g4f6 g8f8 f6h7 f8f7 a1h8 f4b4 b8c8 b4f4 h7g5 f7g6 h8g8 g6f6 \
-                 g8d5 f4h4 c8d7 h4h8 d5d4 f6f5 d4h8 f5f4 h8h3 f4e5 g5e4 e5d4 h3c3 d4d5 e4f6",
+            nodes: "4849",
+            tbhits: "206",
+            pv: "h2h1q f5h7 h1a1 h8g8 g4f6 g8f8 f6h7 f8g8 h7f6 g8f7 f6d7 f7g6 d7e5 g6f5 a1e1 f4a4 \
+                 e5f7 a4a3 e1b1 f5e6 b1g6 e6d7 g6d6 d7e8 d6a3 e8d7 a3d6 d7e8 d6d8 e8f7 d8g5 f7f8 b8c7 \
+                 f8e8 g5f4 e8e7 f4f5 e7e8 c7d6 e8d8 f5d7",
             bestmove: "bestmove h2h1q ponder f5h7",
         },
     );
@@ -234,10 +235,10 @@ fn probe_limit_below_the_root_man_count_still_extends_the_pv() {
             depth: 11,
             seldepth: "13",
             score: "19999",
-            nodes: "3037",
-            tbhits: "82",
-            pv: "b1d1 c4b5 c2b2 b5c4 d1d2 c4b4 d2c2 b4a4 c2c4 a4a5 b2a3 a5b5 a3b3 b5a5 c4b4 a5a6 b3a4 \
-                 a6a7 a4a5 a7a8 a5b6 a8b8 b4c4 b8a8 c4c8",
+            nodes: "2912",
+            tbhits: "271",
+            pv: "b1d1 c4b5 d1d2 b5b4 c2b2 b4c4 d2d1 c4b4 d1c1 b4a4 c1c4 a4a5 b2a3 a5b5 a3b3 b5a5 c4b4 \
+                 a5a6 b3a4 a6a7 a4a5 a7a8 a5b6 a8b8 b4c4 b8a8 c4c8",
             bestmove: "bestmove b1d1 ponder c4b5",
         },
     );
@@ -254,9 +255,9 @@ fn pv_extension_that_finds_a_fifty_move_draw_corrects_the_printed_score() {
             fen: "8/8/6k1/3B4/3K4/4N3/8/8 w - - 54 106",
             options: &[],
             depth: 8,
-            seldepth: "7",
+            seldepth: "8",
             score: "0",
-            nodes: "868",
+            nodes: "1067",
             tbhits: "26",
             pv: "d4e5 g6g7 e3f5 g7g6 d5e6 g6g5 f5e7 g5h6 e5f6 h6h7 e7g6 h7h6 e6g8 h6h5 g6e5 h5h4 g8d5 \
                  h4h5 d5e4 h5h6 e5g4 h6h5 f6f5 h5h4 f5f4 h4h5 e4b1 h5h4 b1g6 h4h3 g4e3 h3h4 e3g2 h4h3 \

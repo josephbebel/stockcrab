@@ -960,19 +960,19 @@ fn nnue_incremental_matches_full_refresh_at_depth() {
 /// which the incremental-vs-refresh test above cannot see; every target runs
 /// them against whichever kernel it compiles.
 /// Re-derived whenever the default network changes; these are for
-/// `nn-684d0e60e71d.nnue` (upstream 88337401, SFNNv20).
+/// `nn-cffaa7088d7d.nnue` (upstream 96b1f64e, SFNNv20).
 const NNUE_GOLDEN: &[(&str, Value)] = &[
-    (START_FEN, 121),
-    (KIWIPETE_FEN, -490),
-    ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11", 34),
-    ("8/1p3pp1/7p/5P1P/2k3P1/8/2K2P2/8 w - - 0 1", -818),
+    (START_FEN, 141),
+    (KIWIPETE_FEN, -671),
+    ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11", 16),
+    ("8/1p3pp1/7p/5P1P/2k3P1/8/2K2P2/8 w - - 0 1", -229),
     (
         "k7/2n1n3/1nbNbn2/2NbRBn1/1nbRQR2/2NBRBN1/3N1N2/7K w - - 0 1",
-        5115,
+        4379,
     ),
     (
         "4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19",
-        -91,
+        -134,
     ),
 ];
 

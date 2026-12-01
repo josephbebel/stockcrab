@@ -2063,7 +2063,7 @@ impl Worker {
                 // Step 10. Null move search with verification search
                 if cut_node
                     && (*ss).static_eval + 50 * (*ss).prior_nmp_fail_high
-                        >= beta - 13 * depth - 46 * improving as i32 + 390
+                        >= beta - 14 * depth - 46 * improving as i32 + 368
                     && excluded_move == Move::none()
                     && pos.non_pawn_material_of(us) > 0
                     && (*ss).ply >= self.nmp_min_ply.load(Ordering::Relaxed) as i32
@@ -2114,6 +2114,9 @@ impl Worker {
                             (*ss).prior_nmp_fail_high += 1;
                             return value;
                         }
+                    } else if value < beta && value >= beta - 57 && depth >= 2 {
+                        // A near miss suggests a real move can hold beta.
+                        depth -= 1;
                     }
                 }
 
@@ -2528,97 +2531,100 @@ impl Worker {
                 // Add extension
                 new_depth += extension;
 
-                // Decrease reduction for PvNodes
-                if (*ss).tt_pv {
-                    r -= 3188
-                        + pv_node as i32 * 986
-                        + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
-                        + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
-                }
-
-                r += 696; // Base reduction offset to compensate for other tweaks
-                r -= move_count * 70;
-                r -= correction_value.abs() / 25622;
-
-                // Increase reduction for cut nodes
-                if cut_node {
-                    r += 4267 + 1031 * (tt_data.mv == Move::none()) as i32;
-                }
-
-                // Increase reduction if ttMove is a capture
-                if tt_capture {
-                    r += 1057;
-                }
-
-                // Increase reduction if next ply has a lot of fail high
-                if (*ss.offset(1)).cutoff_cnt > 1 {
-                    r += 257
-                        + 1061 * ((*ss.offset(1)).cutoff_cnt > 2) as i32
-                        + 1154 * all_node as i32;
-                }
-                // For first picked move (ttMove) reduce reduction
-                else if move_ == tt_data.mv {
-                    r -= 1909;
-                }
-
-                if capture {
-                    // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
-                    (*ss).stat_score = {
-                        (973 * piece_value(pos.captured_piece())
-                            + 124
-                                * (**self
-                                    .capture_history
-                                    .get_unchecked(moved_piece as usize)
-                                    .get_unchecked(move_.to_sq() as usize)
-                                    .get_unchecked((*ss).capture_to_attacked as usize)
-                                    .get_unchecked(piece_type(pos.captured_piece()) as usize))
-                                    as i32)
-                            / 128
-                    };
-                } else {
-                    // SAFETY: us is 0 or 1, raw() is u16, moved_piece is Piece, to_sq is Square
-                    (*ss).stat_score = {
-                        (2236
-                            * self
-                                .main_history
-                                .get_unchecked(us as usize)
-                                .get_unchecked(move_.raw() as usize)
-                                .get() as i32
-                            + 1160
-                                * (*cont_hist.get_unchecked(0))
-                                    .get_unchecked(moved_piece as usize)
-                                    .get_unchecked(move_.to_sq() as usize)
-                                    .get() as i32
-                            + 1082
-                                * (*cont_hist.get_unchecked(1))
-                                    .get_unchecked(moved_piece as usize)
-                                    .get_unchecked(move_.to_sq() as usize)
-                                    .get() as i32)
-                            / 1024
-                    };
-                }
-
-                // Decrease/increase reduction for moves with a good/bad history
-                r -= (*ss).stat_score * 429 / 4096;
-
-                // Reduce less aggressively in loose alpha windows.
-                if !capture && !is_decisive(alpha) {
-                    r += 3 * (alpha - eval).clamp(-64, 96);
-                }
-
-                // Scale up reductions for expected ALL nodes
-                if all_node {
-                    // div_pos: depth >= 1 here (the node is past the depth <= 0 qsearch dive), so
-                    // the divisor is at least 542.
-                    r += div_pos(r * 268, 256 * depth + 286);
-                }
-
-                // When seeking a mate, reduce non-checking moves more and checking moves less.
-                if seek_mate && r > 0 {
-                    r += if gives_check { -r } else { r } / 4;
-                }
-
                 // Step 18. Compute and apply late moves reductions/extensions (LMR)
+                if pv_node || depth > 1 {
+                    // Decrease reduction for PvNodes
+                    if (*ss).tt_pv {
+                        r -= 3188
+                            + pv_node as i32 * 986
+                            + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
+                            + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
+                    }
+
+                    r += 696; // Base reduction offset to compensate for other tweaks
+                    r -= move_count * 70;
+                    r -= correction_value.abs() / 25622;
+
+                    // Increase reduction for cut nodes
+                    if cut_node {
+                        r += 4267 + 1031 * (tt_data.mv == Move::none()) as i32;
+                    }
+
+                    // Increase reduction if ttMove is a capture
+                    if tt_capture {
+                        r += 1057;
+                    }
+
+                    // Increase reduction if next ply has a lot of fail high
+                    if (*ss.offset(1)).cutoff_cnt > 1 {
+                        r += 257
+                            + 1061 * ((*ss.offset(1)).cutoff_cnt > 2) as i32
+                            + 1154 * all_node as i32;
+                    }
+                    // For first picked move (ttMove) reduce reduction
+                    else if move_ == tt_data.mv {
+                        r -= 1909;
+                    }
+
+                    if capture {
+                        // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
+                        (*ss).stat_score = {
+                            (973 * piece_value(pos.captured_piece())
+                                + 124
+                                    * (**self
+                                        .capture_history
+                                        .get_unchecked(moved_piece as usize)
+                                        .get_unchecked(move_.to_sq() as usize)
+                                        .get_unchecked((*ss).capture_to_attacked as usize)
+                                        .get_unchecked(piece_type(pos.captured_piece()) as usize))
+                                        as i32)
+                                / 128
+                        };
+                    } else {
+                        // SAFETY: us is 0 or 1, raw() is u16, moved_piece is Piece, to_sq is Square
+                        (*ss).stat_score = {
+                            (2236
+                                * self
+                                    .main_history
+                                    .get_unchecked(us as usize)
+                                    .get_unchecked(move_.raw() as usize)
+                                    .get() as i32
+                                + 1160
+                                    * (*cont_hist.get_unchecked(0))
+                                        .get_unchecked(moved_piece as usize)
+                                        .get_unchecked(move_.to_sq() as usize)
+                                        .get() as i32
+                                + 1082
+                                    * (*cont_hist.get_unchecked(1))
+                                        .get_unchecked(moved_piece as usize)
+                                        .get_unchecked(move_.to_sq() as usize)
+                                        .get() as i32)
+                                / 1024
+                        };
+                    }
+
+                    // Decrease/increase reduction for moves with a good/bad history
+                    r -= (*ss).stat_score * 429 / 4096;
+
+                    // Reduce less aggressively in loose alpha windows.
+                    if !capture && !is_decisive(alpha) {
+                        r += 3 * (alpha - eval).clamp(-64, 96);
+                    }
+
+                    // Scale up reductions for expected ALL nodes
+                    if all_node {
+                        // div_pos: depth >= 1 here (the node is past the depth <= 0 qsearch dive), so
+                        // the divisor is at least 542.
+                        r += div_pos(r * 268, 256 * depth + 286);
+                    }
+
+                    // When seeking a mate, reduce non-checking moves more and checking moves less.
+                    if seek_mate && r > 0 {
+                        r += if gives_check { -r } else { r } / 4;
+                    }
+                }
+
+                // Apply the computed LMR.
                 if depth >= 2 && move_count > 1 {
                     // In general we want to cap the LMR depth search at new_depth, but when
                     // reduction is negative, we allow this move a limited search extension
@@ -3758,10 +3764,10 @@ impl Worker {
 
             // Extra penalty for a quiet early move that was not a TT move in the
             // previous ply when it gets refuted.
-            if let Some(prev_sq) = prev_sq
-                && (*ss.offset(-1)).move_count == 1 + (*ss.offset(-1)).tt_hit as i32
+            if (*ss.offset(-1)).move_count == 1 + (*ss.offset(-1)).tt_hit as i32
                 && pos.captured_piece() == NO_PIECE
             {
+                let prev_sq = prev_sq.expect("a searched quiet move has a destination");
                 self.update_continuation_histories(
                     ss.offset(-1),
                     pos.piece_on(prev_sq),
