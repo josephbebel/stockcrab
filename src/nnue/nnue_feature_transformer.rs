@@ -537,6 +537,7 @@ impl FeatureTransformer {
                     &accumulation[persp],
                     &mut transformed_features[element_offset..],
                     L1 / 2,
+                    None,
                 );
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
@@ -603,14 +604,18 @@ impl FeatureTransformer {
         accumulation: &[BiasType],
         output: &mut [MaybeUninit<TransformedFeatureType>],
         half_dims: usize,
+        bitset: Option<&mut [MaybeUninit<u8>]>,
     ) {
         assert!(accumulation.len() >= 2 * half_dims && output.len() >= half_dims);
+        if let Some(bitset) = bitset.as_deref() {
+            assert!(half_dims.is_multiple_of(32) && bitset.len() >= half_dims / 32);
+        }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         // SAFETY: AVX2 is enabled by the enclosing `cfg(target_feature)`. `accumulation` has
         // `2 * half_dims` entries and `output` at least `half_dims` bytes (asserted above).
         unsafe {
-            self.transform_avx2(accumulation, output, half_dims);
+            self.transform_avx2(accumulation, output, half_dims, bitset);
         }
 
         #[cfg(all(
@@ -620,12 +625,15 @@ impl FeatureTransformer {
         ))]
         // SAFETY: SSE2 is enabled by the enclosing `cfg(target_feature)`; slice lengths as above.
         unsafe {
-            self.transform_sse2(accumulation, output, half_dims);
+            self.transform_sse2(accumulation, output, half_dims, bitset);
         }
 
         // 32-bit x86 (x86_64 always has SSE2).
         #[cfg(not(target_arch = "x86_64"))]
-        self.transform_scalar(accumulation, output, half_dims);
+        {
+            let _ = bitset; // only the x86-64 kernels record it
+            self.transform_scalar(accumulation, output, half_dims);
+        }
     }
 
     /// AVX-512 implementation. The 512-bit pack has a different lane order
@@ -755,6 +763,7 @@ impl FeatureTransformer {
         accumulation: &[BiasType],
         output: &mut [MaybeUninit<TransformedFeatureType>],
         half_dims: usize,
+        mut bitset: Option<&mut [MaybeUninit<u8>]>,
     ) {
         use core::arch::x86_64::*;
 
@@ -791,6 +800,14 @@ impl FeatureTransformer {
 
             let packed = _mm256_packus_epi16(product_a, product_b);
             _mm256_storeu_si256(output_bytes.add(offset) as *mut __m256i, packed);
+
+            // C++ `NNZCursor::record2`: one bit per non-zero four-byte chunk.
+            if let Some(bitset) = bitset.as_deref_mut() {
+                let nnz = _mm256_cmpgt_epi32(packed, zero);
+                bitset
+                    .get_unchecked_mut(j)
+                    .write(_mm256_movemask_ps(_mm256_castsi256_ps(nnz)) as u8);
+            }
         }
 
         // Handle remaining elements - write as bytes
@@ -820,6 +837,7 @@ impl FeatureTransformer {
         accumulation: &[BiasType],
         output: &mut [MaybeUninit<TransformedFeatureType>],
         half_dims: usize,
+        mut bitset: Option<&mut [MaybeUninit<u8>]>,
     ) {
         use core::arch::x86_64::*;
 
@@ -832,6 +850,8 @@ impl FeatureTransformer {
         let zero = _mm_setzero_si128();
         let one = _mm_set1_epi16(FT_MAX_VAL as i16); // SF18: FtMaxVal == 255
         const SHIFT: i32 = 7;
+
+        let mut low_bits = 0;
 
         for j in 0..chunks {
             let offset = j * CHUNK_SIZE;
@@ -853,6 +873,19 @@ impl FeatureTransformer {
 
             let packed = _mm_packus_epi16(product_a, product_b);
             _mm_storeu_si128(output_bytes.add(offset) as *mut __m128i, packed);
+
+            // C++ `NNZCursor::record2`: two vectors of four chunks make one bitset byte.
+            if let Some(bitset) = bitset.as_deref_mut() {
+                let nnz = _mm_cmpgt_epi32(packed, zero);
+                let bits = _mm_movemask_ps(_mm_castsi128_ps(nnz)) as u8;
+                if j % 2 == 0 {
+                    low_bits = bits;
+                } else {
+                    bitset
+                        .get_unchecked_mut(j / 2)
+                        .write(low_bits | (bits << 4));
+                }
+            }
         }
 
         // Handle remaining elements - write as bytes
@@ -949,14 +982,14 @@ impl FeatureTransformer {
         }
     }
 
-    /// AArch64 entry point that also records the non-zero-chunk bitset consumed by the first
+    /// Entry point that also records the non-zero-chunk bitset consumed by the first
     /// sparse affine layer, as the C++ `transform` does through `NNZInfo::make_cursor`
     /// (nnz_helper.h): perspective `p` owns bitset bytes `p * L1 / 64 ..`, one byte per 32
     /// transformed features (eight four-byte chunks).
     ///
     /// Every one of the first `L1` bytes of `transformed_features` and every byte of `bitset`
     /// is written, so after the call both may be treated as initialised.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(stockcrab_nnz_bitset)]
     #[inline(always)]
     pub(crate) fn transform_with_bitset(
         &self,
@@ -977,12 +1010,14 @@ impl FeatureTransformer {
         let accumulation = &accumulator_state.accumulation;
 
         for p in 0..2 {
-            self.transform_neon_bitset(
-                &accumulation[perspectives[p] as usize],
-                &mut transformed_features[(L1 / 2) * p..],
-                L1 / 2,
-                &mut bitset[(L1 / 64) * p..],
-            );
+            let accumulation = &accumulation[perspectives[p] as usize];
+            let output = &mut transformed_features[(L1 / 2) * p..];
+            let bitset = &mut bitset[(L1 / 64) * p..];
+
+            #[cfg(target_arch = "aarch64")]
+            self.transform_neon_bitset(accumulation, output, L1 / 2, bitset);
+            #[cfg(target_arch = "x86_64")]
+            self.transform_simd(accumulation, output, L1 / 2, Some(bitset));
         }
     }
 
@@ -1248,6 +1283,60 @@ mod tests {
     #[allow(unused_imports)] // only the per-ISA SIMD tests below use it
     use super::*;
 
+    /// The x86 transform must write the scalar definition's bytes, and exactly the bits of
+    /// the non-zero four-byte chunks.
+    #[cfg(all(stockcrab_nnz_bitset, target_arch = "x86_64"))]
+    #[test]
+    fn x86_bitset_transform_matches_scalar_reference() {
+        let ft = FeatureTransformer::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..8 {
+            // Later rounds leave long zero runs, so empty chunks and bytes occur.
+            let mut raw = [0i16; L1];
+            for value in raw.iter_mut() {
+                *value = if next() % 8 < round {
+                    -((next() % 600) as i16)
+                } else {
+                    (next() % 1201) as i16 - 300
+                };
+            }
+            // Without AVX-512 the transform writes in lane order for AVX2, which permutes
+            // the accumulator at load time, so the reference is the plain per-index value.
+            let expected: [u8; L1 / 2] = core::array::from_fn(|k| {
+                let k = if cfg!(target_feature = "avx2") {
+                    // `packus` interleaves the 128-bit lanes of its two operands.
+                    let (block, lane) = (k / 32, k % 32);
+                    block * 32 + [0, 2, 1, 3][lane / 8] * 8 + lane % 8
+                } else {
+                    k
+                };
+                let s0 = (raw[k] as i32).clamp(0, FT_MAX_VAL);
+                let s1 = (raw[k + L1 / 2] as i32).clamp(0, FT_MAX_VAL);
+                ((s0 * s1) / 512) as u8
+            });
+            let mut expected_bits = [0u8; L1 / 64];
+            for chunk in 0..L1 / 8 {
+                if expected[chunk * 4..chunk * 4 + 4].iter().any(|&b| b != 0) {
+                    expected_bits[chunk / 8] |= 1 << (chunk % 8);
+                }
+            }
+
+            let mut got = [0xa5u8; L1 / 2];
+            let mut bits = [MaybeUninit::new(0xa5u8); L1 / 64];
+            ft.transform_simd(&raw, as_uninit_bytes(&mut got), L1 / 2, Some(&mut bits));
+            assert_eq!(got, expected, "round {round}");
+            // SAFETY: the array was created initialised.
+            let bits = bits.map(|b| unsafe { b.assume_init() });
+            assert_eq!(bits, expected_bits, "round {round}");
+        }
+    }
+
     /// `transform_neon_bitset` must write the same bytes as the scalar definition and as
     /// `transform_neon`, and exactly the bits of the non-zero four-byte chunks.
     #[cfg(target_arch = "aarch64")]
@@ -1321,7 +1410,7 @@ mod tests {
         ft.transform_scalar(&raw, as_uninit_bytes(&mut expected), L1 / 2);
         // SAFETY: AVX2 is enabled at compile time; the input and output contain
         // all L1 and L1/2 elements accessed by the unaligned kernel.
-        unsafe { ft.transform_avx2(&permuted, as_uninit_bytes(&mut got), L1 / 2) };
+        unsafe { ft.transform_avx2(&permuted, as_uninit_bytes(&mut got), L1 / 2, None) };
         assert_eq!(got, expected);
     }
 

@@ -1085,9 +1085,9 @@ impl Network {
             &mut nnz,
         );
         // C++ `NNZInfo::bitset`: one bit per four-byte chunk of the transformed features.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(stockcrab_nnz_bitset)]
         let mut nnz_bitset = NnzBitset([core::mem::MaybeUninit::uninit(); L1 / 32]);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(stockcrab_nnz_bitset)]
         transformer.transform_with_bitset(
             pos,
             accumulator_stack,
@@ -1096,7 +1096,7 @@ impl Network {
             &mut nnz_bitset.0,
         );
         #[cfg(not(any(
-            target_arch = "aarch64",
+            stockcrab_nnz_bitset,
             all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1121,7 +1121,7 @@ impl Network {
             target_feature = "avx512bw"
         ))]
         let positional = network[bucket].propagate_with_nnz(transformed_features_slice, &nnz);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(stockcrab_nnz_bitset)]
         let positional = {
             // SAFETY: `transform_with_bitset` wrote all `L1 / 32` bytes of the bitset, so they
             // are initialised; `MaybeUninit<u8>` has the layout of `u8`.
@@ -1130,7 +1130,7 @@ impl Network {
             network[bucket].propagate_with_bitset(transformed_features_slice, bitset)
         };
         #[cfg(not(any(
-            target_arch = "aarch64",
+            stockcrab_nnz_bitset,
             all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1225,7 +1225,7 @@ impl Default for Network {
 struct AlignedTransformedFeatures<const N: usize>([TransformedFeatureType; N]);
 
 /// C++ `NNZInfo::bitset` (nnz_helper.h): `alignas(8) u8 bitset[(Dimensions + 31) / 32]`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(stockcrab_nnz_bitset)]
 #[repr(C, align(8))]
 struct NnzBitset([core::mem::MaybeUninit<u8>; L1 / 32]);
 

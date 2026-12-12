@@ -183,12 +183,12 @@ impl NetworkArchitecture {
         self.propagate_impl(transformed_features, Some(nnz))
     }
 
-    /// AArch64 path using the non-zero-chunk bitset recorded by the feature transformer
+    /// Path using the non-zero-chunk bitset recorded by the feature transformer
     /// (`FeatureTransformer::transform_with_bitset`). This mirrors C++'s `NNZInfo::bitset`
     /// handoff and avoids rescanning the transformed feature buffer in `fc_0`.
     // Kept out of line so that `Network::evaluate` stays the size it has in C++; the layers
     // themselves are inlined into this body.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(stockcrab_nnz_bitset)]
     #[inline(never)]
     pub(crate) fn propagate_with_bitset(
         &self,
@@ -214,7 +214,7 @@ impl NetworkArchitecture {
         bitset: Option<&[u8]>,
     ) -> i32 {
         let _ = nnz; // only the AVX-512 path consumes the non-zero chunk list
-        let _ = bitset; // only the AArch64 path consumes the non-zero chunk bitset
+        let _ = bitset; // only the `stockcrab_nnz_bitset` path consumes the non-zero chunk bitset
         const FC_0_OUTPUTS: usize = L2;
         const FC_1_OUTPUTS: usize = L3;
         // concat_buffer holds [ac_sqr_0 | ac_0 | ac_sqr_1 | ac_1]
@@ -253,7 +253,7 @@ impl NetworkArchitecture {
             self.fc_0
                 .propagate(transformed_features, &mut buffer.fc_0_out[..FC_0_OUTPUTS]);
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(stockcrab_nnz_bitset)]
         if let Some(bitset) = bitset {
             self.fc_0.propagate_with_bitset(
                 transformed_features,
@@ -265,7 +265,7 @@ impl NetworkArchitecture {
                 .propagate(transformed_features, &mut buffer.fc_0_out[..FC_0_OUTPUTS]);
         }
         #[cfg(not(any(
-            target_arch = "aarch64",
+            stockcrab_nnz_bitset,
             all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",

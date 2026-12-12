@@ -51,6 +51,32 @@ fn affine_transform_non_ssse3<const INPUT_DIMENSIONS: usize, const OUTPUT_DIMENS
     input: &[u8],
     padded_input_dimensions: usize,
 ) {
+    // Like C++, the SSE2 kernel reads whole 16-byte chunks. Callers that pass unpadded
+    // slices (tests only; `propagate` asserts the padding) take the loop below.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        let chunked = INPUT_DIMENSIONS.div_ceil(16) * 16;
+        if input.len() >= chunked
+            && padded_input_dimensions >= chunked
+            && weights.len() >= OUTPUT_DIMENSIONS * padded_input_dimensions
+            && biases.len() >= OUTPUT_DIMENSIONS
+            && output.len() >= OUTPUT_DIMENSIONS
+        {
+            // SAFETY: SSE2 is enabled by the enclosing `cfg(target_feature)` and the slice
+            // lengths were just checked.
+            unsafe {
+                affine_transform_sse2::<INPUT_DIMENSIONS, OUTPUT_DIMENSIONS>(
+                    output,
+                    weights,
+                    biases,
+                    input,
+                    padded_input_dimensions,
+                )
+            };
+            return;
+        }
+    }
+
     // Copy biases to output (biases are already i32)
     output[..OUTPUT_DIMENSIONS].copy_from_slice(&biases[..OUTPUT_DIMENSIONS]);
 
@@ -63,6 +89,55 @@ fn affine_transform_non_ssse3<const INPUT_DIMENSIONS: usize, const OUTPUT_DIMENS
                 output[j] += (w[j * padded_input_dimensions] as i32) * in_val;
             }
         }
+    }
+}
+
+/// The `USE_SSE2` branch of C++ `affine_transform_non_ssse3`: one dot product per output,
+/// sixteen inputs at a time.
+///
+/// # Safety
+///
+/// With `chunked = INPUT_DIMENSIONS.div_ceil(16) * 16`: `input.len() >= chunked`,
+/// `padded_input_dimensions >= chunked`, `weights.len() >= OUTPUT_DIMENSIONS *
+/// padded_input_dimensions`, and `output` and `biases` hold `OUTPUT_DIMENSIONS` entries.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+unsafe fn affine_transform_sse2<const INPUT_DIMENSIONS: usize, const OUTPUT_DIMENSIONS: usize>(
+    output: &mut [i32],
+    weights: &[WeightType],
+    biases: &[BiasType],
+    input: &[u8],
+    padded_input_dimensions: usize,
+) {
+    use core::arch::x86_64::*;
+
+    let num_chunks = INPUT_DIMENSIONS.div_ceil(16);
+    let zeros = _mm_setzero_si128();
+    let input_vector = input.as_ptr() as *const __m128i;
+
+    for i in 0..OUTPUT_DIMENSIONS {
+        let offset = i * padded_input_dimensions;
+
+        let mut sum_lo = _mm_cvtsi32_si128(*biases.get_unchecked(i));
+        let mut sum_hi = zeros;
+        let row = weights.as_ptr().add(offset) as *const __m128i;
+        for j in 0..num_chunks {
+            let row_j = _mm_loadu_si128(row.add(j));
+            let input_j = _mm_loadu_si128(input_vector.add(j));
+            let extended_row_lo = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(row_j, row_j));
+            let extended_row_hi = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(row_j, row_j));
+            let extended_input_lo = _mm_unpacklo_epi8(input_j, zeros);
+            let extended_input_hi = _mm_unpackhi_epi8(input_j, zeros);
+            let product_lo = _mm_madd_epi16(extended_row_lo, extended_input_lo);
+            let product_hi = _mm_madd_epi16(extended_row_hi, extended_input_hi);
+            sum_lo = _mm_add_epi32(sum_lo, product_lo);
+            sum_hi = _mm_add_epi32(sum_hi, product_hi);
+        }
+        let mut sum = _mm_add_epi32(sum_lo, sum_hi);
+        let sum_high_64 = _mm_shuffle_epi32::<0b01_00_11_10>(sum);
+        sum = _mm_add_epi32(sum, sum_high_64);
+        let sum_second_32 = _mm_shufflelo_epi16::<0b01_00_11_10>(sum);
+        sum = _mm_add_epi32(sum, sum_second_32);
+        *output.get_unchecked_mut(i) = _mm_cvtsi128_si32(sum);
     }
 }
 
@@ -1044,6 +1119,48 @@ mod tests {
         // Expected output[1] = 200 + 1+2+3+4+5+6+7+8 = 200 + 36 = 236
         assert_eq!(output[0], 304, "Output 0 dot product incorrect");
         assert_eq!(output[1], 236, "Output 1 dot product incorrect");
+    }
+
+    /// The padded (vectorized where available) fallback matches a plain dot product on
+    /// random data with extreme weights and inputs.
+    #[test]
+    fn non_ssse3_fallback_matches_reference() {
+        const IN: usize = 64;
+        const OUT: usize = 32;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200 {
+            let weights: Vec<i8> = (0..OUT * IN)
+                .map(|_| match next() % 8 {
+                    0 => -128,
+                    1 => 127,
+                    _ => next() as i8,
+                })
+                .collect();
+            let biases: Vec<i32> = (0..OUT).map(|_| (next() % 20001) as i32 - 10000).collect();
+            let input: Vec<u8> = (0..IN)
+                .map(|_| match next() % 4 {
+                    0 => 0,
+                    1 => 127,
+                    _ => (next() % 128) as u8,
+                })
+                .collect();
+            let want: Vec<i32> = (0..OUT)
+                .map(|k| {
+                    (0..IN).fold(biases[k], |sum, i| {
+                        sum + i32::from(weights[k * IN + i]) * i32::from(input[i])
+                    })
+                })
+                .collect();
+            let mut got = [0i32; OUT];
+            affine_transform_non_ssse3::<IN, OUT>(&mut got, &weights, &biases, &input, IN);
+            assert_eq!(got.as_slice(), want.as_slice());
+        }
     }
 
     /// Test that propagate handles all chunks correctly for larger inputs

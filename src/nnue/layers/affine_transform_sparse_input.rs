@@ -23,8 +23,8 @@
 //! than written for readability: check the generated assembly before
 //! "simplifying" anything in the hot loop.
 //!
-//! On AArch64 `Network::evaluate` does not scan for non-zero chunks here: the feature
-//! transformer records a bitset while it writes its output and `propagate_with_bitset` walks
+//! On AArch64 and on x86-64 with SSSE3 but without AVX-512, `Network::evaluate` does not
+//! scan for non-zero chunks here: the feature transformer records a bitset while it writes its output and `propagate_with_bitset` walks
 //! it, as in C++ (`NNZInfo::bitset`). `propagate` with its `find_nnz` pass is the
 //! self-contained entry point used by `trace_evaluate` and the tests.
 
@@ -888,19 +888,20 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
         }
     }
 
-    /// AArch64 entry point used when the feature transformer already recorded the
+    /// Entry point used when the feature transformer already recorded the
     /// non-zero-chunk bitset (C++ `NNZInfo::bitset`, nnz_helper.h): bit `i` of the
     /// little-endian bitset is set iff the four input bytes `4 * i .. 4 * i + 4` are not all
     /// zero. A set bit over an all-zero chunk is harmless (it adds zero); a clear bit over a
     /// non-zero chunk would drop that chunk's contribution.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(stockcrab_nnz_bitset)]
     #[inline(always)]
     pub(crate) fn propagate_with_bitset(&self, input: &[u8], output: &mut [i32], bitset: &[u8]) {
-        // C++: static_assert(InputDimensions % 256 == 0); the kernels store whole 4-lane
+        // C++: static_assert(InputDimensions % 256 == 0); the kernels store whole vector
         // registers into a 16-register accumulator file.
         const {
+            let lanes = if cfg!(target_feature = "avx2") { 8 } else { 4 };
             assert!(IN_DIMS.is_multiple_of(256));
-            assert!(OUT_DIMS.is_multiple_of(4) && OUT_DIMS / 4 <= 16);
+            assert!(OUT_DIMS.is_multiple_of(lanes) && OUT_DIMS / lanes <= 16);
         };
         assert!(input.len() >= Self::NUM_CHUNKS * 4 && output.len() >= OUT_DIMS);
         assert!(
@@ -911,10 +912,135 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
 
         // SAFETY: input is 4-byte aligned with >= NUM_CHUNKS*4 == IN_DIMS bytes, output holds >=
         // OUT_DIMS i32 and the bitset >= IN_DIMS / 32 bytes (all asserted above), so every bit
-        // index is below NUM_CHUNKS. The SDOT kernel exists only under cfg(stockcrab_dotprod):
-        // either the target has `dotprod` or the user asserted dot-product hardware with the
+        // index is below NUM_CHUNKS. The x86 kernels are compiled only with their ISA enabled.
+        // The SDOT kernel exists only under cfg(stockcrab_dotprod): either the target has `dotprod` or the user asserted dot-product hardware with the
         // `neon-dotprod` Cargo feature.
         unsafe { self.propagate_sparse_bitset(input, output, bitset) };
+    }
+
+    /// Bitset-driven sparse propagation - AVX2 version (the C++ `USE_AVX2` bitset walk of
+    /// `AffineTransformSparseInput::propagate`; with AVX-VNNI two chunks per iteration feed
+    /// two dependency chains).
+    #[cfg(all(stockcrab_nnz_bitset, target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    unsafe fn propagate_sparse_bitset(&self, input: &[u8], output: &mut [i32], bitset: &[u8]) {
+        use crate::nnue::simd::avx2::m256_add_dpbusd_epi32;
+        use core::arch::x86_64::*;
+
+        const MAX_ACCUMS: usize = 16;
+        let num_accums = OUT_DIMS / 8;
+
+        let input32 = input.as_ptr() as *const i32;
+        let weights_cp = self.weights.as_ptr();
+
+        // Registers beyond the ones in use are never read, so the compiler drops them.
+        let mut acc = [_mm256_setzero_si256(); 2 * MAX_ACCUMS];
+        for k in 0..num_accums {
+            acc[k] = _mm256_loadu_si256(self.biases.as_ptr().add(k * 8) as *const __m256i);
+        }
+
+        for k in 0..IN_DIMS / 256 {
+            let mut bits = (bitset.as_ptr().add(k * 8) as *const u64).read_unaligned();
+            let base = k * 64;
+
+            let base_addr = input32.add(base);
+            let weights_base = weights_cp.add(base * OUT_DIMS * Self::CHUNK_SIZE);
+            let column = |i: usize| weights_base.add(i * OUT_DIMS * Self::CHUNK_SIZE);
+
+            #[cfg(target_feature = "avxvnni")]
+            while bits != 0 {
+                let i0 = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let in0 = _mm256_set1_epi32(base_addr.add(i0).read_unaligned());
+                let col0 = column(i0) as *const __m256i;
+
+                if bits == 0 {
+                    for l in 0..num_accums {
+                        m256_add_dpbusd_epi32(&mut acc[l], in0, _mm256_loadu_si256(col0.add(l)));
+                    }
+                    break;
+                }
+
+                let i1 = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let in1 = _mm256_set1_epi32(base_addr.add(i1).read_unaligned());
+                let col1 = column(i1) as *const __m256i;
+
+                for l in 0..num_accums {
+                    m256_add_dpbusd_epi32(&mut acc[l], in0, _mm256_loadu_si256(col0.add(l)));
+                    m256_add_dpbusd_epi32(
+                        &mut acc[l + num_accums],
+                        in1,
+                        _mm256_loadu_si256(col1.add(l)),
+                    );
+                }
+            }
+
+            #[cfg(not(target_feature = "avxvnni"))]
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let in_vec = _mm256_set1_epi32(base_addr.add(i).read_unaligned());
+                let col = column(i) as *const __m256i;
+                for l in 0..num_accums {
+                    m256_add_dpbusd_epi32(&mut acc[l], in_vec, _mm256_loadu_si256(col.add(l)));
+                }
+            }
+        }
+
+        for l in 0..num_accums {
+            // The second chain stays zero without AVX-VNNI.
+            if cfg!(target_feature = "avxvnni") {
+                acc[l] = _mm256_add_epi32(acc[l], acc[l + num_accums]);
+            }
+            _mm256_storeu_si256(output.as_mut_ptr().add(l * 8) as *mut __m256i, acc[l]);
+        }
+    }
+
+    /// Bitset-driven sparse propagation - SSSE3 version.
+    #[cfg(all(
+        stockcrab_nnz_bitset,
+        target_arch = "x86_64",
+        not(target_feature = "avx2")
+    ))]
+    #[inline(always)]
+    unsafe fn propagate_sparse_bitset(&self, input: &[u8], output: &mut [i32], bitset: &[u8]) {
+        use core::arch::x86_64::*;
+
+        const MAX_ACCUMS: usize = 16;
+        let num_accums = OUT_DIMS / 4;
+
+        let input32 = input.as_ptr() as *const i32;
+        let weights_cp = self.weights.as_ptr();
+        let ones = _mm_set1_epi16(1);
+
+        let mut acc = [_mm_setzero_si128(); MAX_ACCUMS];
+        for k in 0..num_accums {
+            acc[k] = _mm_loadu_si128(self.biases.as_ptr().add(k * 4) as *const __m128i);
+        }
+
+        for k in 0..IN_DIMS / 256 {
+            let mut bits = (bitset.as_ptr().add(k * 8) as *const u64).read_unaligned();
+            let base = k * 64;
+
+            let base_addr = input32.add(base);
+            let weights_base = weights_cp.add(base * OUT_DIMS * Self::CHUNK_SIZE);
+
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let in_vec = _mm_set1_epi32(base_addr.add(i).read_unaligned());
+                let col = weights_base.add(i * OUT_DIMS * Self::CHUNK_SIZE) as *const __m128i;
+                for l in 0..num_accums {
+                    let product = _mm_maddubs_epi16(in_vec, _mm_loadu_si128(col.add(l)));
+                    acc[l] = _mm_add_epi32(acc[l], _mm_madd_epi16(product, ones));
+                }
+            }
+        }
+
+        for l in 0..num_accums {
+            _mm_storeu_si128(output.as_mut_ptr().add(l * 4) as *mut __m128i, acc[l]);
+        }
     }
 
     /// Bitset-driven sparse propagation - NON-DOTPROD version (the generic `#else` branch of
@@ -1507,7 +1633,7 @@ mod tests {
     /// dense reference for every bit pattern class: empty words, words with 1, 2 and 3 + n
     /// chunks (the three tail bodies of the SDOT kernel), full words, and set bits over
     /// all-zero chunks.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(stockcrab_nnz_bitset)]
     #[test]
     fn test_propagate_with_bitset_matches_dense() {
         type NetLayer = AffineTransformSparseInput<1024, 32>;

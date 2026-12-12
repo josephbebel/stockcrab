@@ -31,6 +31,9 @@
 //!   feature (Apple Silicon by default, or `-C target-cpu`/`target-feature`) or
 //!   the `neon-dotprod` Cargo feature asserts it. Selects the SDOT NNUE kernels,
 //!   like `dotprod=yes` in the upstream Makefile.
+//! * `stockcrab_nnz_bitset`: the targets whose feature transformer records the
+//!   non-zero-chunk bitset for the first affine layer (C++ `NNZInfo::bitset`):
+//!   AArch64, and x86-64 with SSSE3 but without the AVX-512 index list.
 //!
 //! No wall-clock date is embedded, so rebuilding the same source gives the
 //! same binary identity.
@@ -79,7 +82,24 @@ fn aarch64_dotprod() -> bool {
                 .any(|feature| feature == "dotprod"))
 }
 
+/// Whether the NNUE kernels hand a non-zero-chunk bitset from the feature
+/// transformer to the first affine layer.
+fn nnz_bitset() -> bool {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let features = var("CARGO_CFG_TARGET_FEATURE");
+    let has = |name: &str| features.split(',').any(|feature| feature == name);
+    match var("CARGO_CFG_TARGET_ARCH").as_str() {
+        "aarch64" => true,
+        "x86_64" => has("ssse3") && !(has("avx512f") && has("avx512bw")),
+        _ => false,
+    }
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(stockcrab_nnz_bitset)");
+    if nnz_bitset() {
+        println!("cargo:rustc-cfg=stockcrab_nnz_bitset");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(stockcrab_dotprod)");
     if aarch64_dotprod() {
