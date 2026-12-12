@@ -225,7 +225,7 @@ pub struct Stack {
     pub tt_pv: bool,
     pub tt_hit: bool,
     pub follow_pv: bool,
-    pub capture_to_attacked: bool,
+    pub capture_entry: CaptureIndex,
     pub cutoff_cnt: i32,
     pub reduction: i32,
     pub prior_nmp_fail_high: i32,
@@ -247,7 +247,7 @@ impl Default for Stack {
             tt_pv: false,
             tt_hit: false,
             follow_pv: false,
-            capture_to_attacked: false,
+            capture_entry: CaptureIndex::default(),
             cutoff_cnt: 0,
             reduction: 0,
             prior_nmp_fail_high: 0,
@@ -271,7 +271,7 @@ impl Clone for Stack {
             tt_pv: self.tt_pv,
             tt_hit: self.tt_hit,
             follow_pv: self.follow_pv,
-            capture_to_attacked: self.capture_to_attacked,
+            capture_entry: self.capture_entry,
             cutoff_cnt: self.cutoff_cnt,
             reduction: self.reduction,
             prior_nmp_fail_high: self.prior_nmp_fail_high,
@@ -762,6 +762,12 @@ impl Worker {
                 });
             }
             self.main_manager().call_on_update_no_moves(info);
+            // Wait for "stop" or "ponderhit" in ponder and infinite mode (see below)
+            while !self.should_stop()
+                && (self.main_manager().get_ponder() || self.limits.infinite != 0)
+            {
+                std::hint::spin_loop();
+            }
             let bestmove = UciEngine::move_str(Move::none(), self.root_pos.is_chess960());
             self.main_manager().call_on_bestmove(&bestmove, "");
             return;
@@ -1036,6 +1042,27 @@ impl Worker {
         }
     }
 
+    /// Order the searched PV lines of a MultiPV analysis with the root in the
+    /// tablebases (inline in C++ `iterative_deepening`).
+    fn sort_tb_multi_pv(&mut self, pv_idx: usize, multi_pv: usize) {
+        if !self.root_moves[pv_idx].is_inexact() {
+            let (mut tb_rank, score) = {
+                let searched = &self.root_moves[pv_idx];
+                (searched.tb_rank, searched.score)
+            };
+            debug_assert!(!((tb_rank >= 0 && is_mated(score)) || (tb_rank <= 0 && is_mate(score))));
+            if tb_rank > 0 && is_mate(score) {
+                tb_rank = max(tb_rank, self.root_moves[0].tb_rank);
+            } else if tb_rank < 0 && is_mated(score) {
+                for rm in self.root_moves.iter().take(multi_pv) {
+                    tb_rank = min(tb_rank, rm.tb_rank);
+                }
+            }
+            self.root_moves[pv_idx].tb_rank = tb_rank;
+        }
+        self.root_moves[..=pv_idx].sort_by(|a, b| b.tb_rank.cmp(&a.tb_rank).then_with(|| a.cmp(b)));
+    }
+
     /// Main iterative deepening loop. It calls search() repeatedly with increasing
     /// depth until the allocated thinking time has been consumed, the user stops
     /// the search, or the maximum search depth is reached.
@@ -1142,7 +1169,6 @@ impl Worker {
         };
 
         let mut search_again_counter = 0;
-        let mut fail_high_recovery = 0;
 
         // Initialize low ply history
         for ply in &mut *self.low_ply_history {
@@ -1247,18 +1273,12 @@ impl Worker {
                 // Start with a small aspiration window and, in the case of a fail
                 // high/low, enlarge the window progressively.
                 let mut failed_high_cnt = 0;
-                if pv_idx == 0 {
-                    fail_high_recovery = max(0, fail_high_recovery - 2);
-                }
                 loop {
                     // Adjust the effective depth searched, but ensure at least one effective increment for every
                     // four searchAgain steps (see issue #2717).
                     let adjusted_depth = max(
                         1,
-                        self.root_depth
-                            - failed_high_cnt
-                            - fail_high_recovery
-                            - 3 * (search_again_counter + 1) / 4,
+                        self.root_depth - failed_high_cnt - 3 * (search_again_counter + 1) / 4,
                     );
 
                     // Move the position out so the search receives disjoint
@@ -1329,19 +1349,23 @@ impl Worker {
                     delta += 49 * delta / 128;
                 }
 
-                // Gradually increase depth after reduced depth search
-                if failed_high_cnt > 0 && pv_idx == 0 {
-                    fail_high_recovery = (failed_high_cnt + 1) / 2 + 2;
-                }
-
                 if self.should_stop() && pv_idx > 0 {
                     self.guard_aborted_multi_pv_line(pv_idx, multi_pv);
                 }
 
-                // Sort PV lines
-                // Sort the PV lines searched so far and update the GUI
-                self.root_moves[pv_first..=pv_idx].sort();
+                if multi_pv > 1 {
+                    // With rootInTB, tbRank may order rootMoves by DTZ: after a rep for wins,
+                    // and for losses with drawing chances. For MultiPV analysis this can lead to
+                    // a non-monotonic order of mate scores. So once search has proven a mate or
+                    // mated-in score, we order such lines by mate score.
+                    if self.tb_config.root_in_tb {
+                        self.sort_tb_multi_pv(pv_idx, multi_pv);
+                    } else {
+                        self.root_moves[pv_first..=pv_idx].sort();
+                    }
+                }
 
+                // Having sorted the PV lines searched so far, we update the GUI
                 // Report PV. Matches C++: send PV info if not stopped, and either this is
                 // the last PV line or we have searched a large number of nodes.
                 if self.is_main_thread()
@@ -1552,9 +1576,25 @@ impl Worker {
                 if let Some(idx) = self.root_moves.iter().position(|rm| rm.pv[0] == best_move) {
                     self.root_moves.swap(0, idx);
                 }
-                if is_loss(self.root_moves[0].score) && self.root_moves[0].score < best_score {
-                    self.root_moves[0].inexact_lower = true;
+                let rm = &mut self.root_moves[0];
+
+                // Make sure we do not show an exact and too short mated-in score
+                if rm.score == -VALUE_INFINITE {
+                    if rm.previous_score != -VALUE_INFINITE
+                        && is_loss(rm.previous_score)
+                        && rm.previous_score < best_score
+                    {
+                        rm.score = rm.previous_score;
+                        rm.uci_score = rm.previous_score;
+                        rm.pv.clone_from(&rm.previous_pv);
+                        rm.inexact_lower = true;
+                        rm.inexact_upper = false;
+                    }
+                } else if is_loss(rm.score) && rm.score < best_score {
+                    rm.inexact_lower = true;
+                    rm.inexact_upper = false;
                 }
+
                 uci_pv_sent = false;
             }
         }
@@ -2329,17 +2369,9 @@ impl Worker {
                     let lmr_depth = new_depth - r / 1024;
 
                     if capture || gives_check {
-                        let to = move_.to_sq();
-                        let attacked = (pos.threats_by(ALL_PIECES) & square_bb_pub(to)) != 0;
-                        let captured_piece = pos.piece_on(to);
-                        // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
-                        let capt_hist = {
-                            self.capture_history
-                                .get_unchecked(moved_piece as usize)
-                                .get_unchecked(to as usize)
-                                .get_unchecked(attacked as usize)
-                                .get_unchecked(piece_type(captured_piece) as usize)
-                        };
+                        let captured_piece = pos.piece_on(move_.to_sq());
+                        let capt_hist = CaptureIndex::new(pos, move_, pos.threats_by(ALL_PIECES))
+                            .entry(&self.capture_history);
 
                         // Futility pruning for captures
                         if !gives_check && lmr_depth < 8 {
@@ -2567,19 +2599,9 @@ impl Worker {
                     }
 
                     if capture {
-                        // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
-                        (*ss).stat_score = {
-                            (973 * piece_value(pos.captured_piece())
-                                + 124
-                                    * (**self
-                                        .capture_history
-                                        .get_unchecked(moved_piece as usize)
-                                        .get_unchecked(move_.to_sq() as usize)
-                                        .get_unchecked((*ss).capture_to_attacked as usize)
-                                        .get_unchecked(piece_type(pos.captured_piece()) as usize))
-                                        as i32)
-                                / 128
-                        };
+                        (*ss).stat_score = (973 * piece_value(pos.captured_piece())
+                            + 124 * (**(*ss).capture_entry.entry(&self.capture_history)) as i32)
+                            / 128;
                     } else {
                         // SAFETY: us is 0 or 1, raw() is u16, moved_piece is Piece, to_sq is Square
                         (*ss).stat_score = {
@@ -2692,7 +2714,7 @@ impl Worker {
                     // Extend one-move PVs and TT moves that would dive into qsearch.
                     // Decisive score handling improves mate finding and retrograde analysis.
                     // See: https://github.com/official-stockfish/Stockfish/pull/6386
-                    if (root_node && self.root_depth >= 2)
+                    if root_node
                         || (move_ == tt_data.mv
                             && ((is_valid(tt_data.value)
                                 && is_decisive(tt_data.value)
@@ -2937,21 +2959,14 @@ impl Worker {
                             .update(scaled_bonus * 329 / 8192);
                     }
                 }
-            } else if let Some(prev_sq) = prev_sq {
+            } else if prev_sq.is_some() {
                 // Bonus for prior capture countermove that caused the fail low
                 debug_assert!(prior_capture);
 
-                let captured_piece = pos.captured_piece();
-                debug_assert!(captured_piece != NO_PIECE);
-                // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
-                {
-                    self.capture_history
-                        .get_unchecked_mut(pos.piece_on(prev_sq) as usize)
-                        .get_unchecked_mut(prev_sq as usize)
-                        .get_unchecked_mut((*ss.offset(-1)).capture_to_attacked as usize)
-                        .get_unchecked_mut(piece_type(captured_piece) as usize)
-                        .update(847);
-                }
+                (*ss.offset(-1))
+                    .capture_entry
+                    .entry_mut(&mut self.capture_history)
+                    .update(847);
             }
 
             if pv_node {
@@ -3368,8 +3383,9 @@ impl Worker {
                     .get_unchecked(moved_pc as usize)
                     .get_unchecked(to) as *const _,
             );
-            (*ss).capture_to_attacked =
-                capture && pos.threats_by(ALL_PIECES) & square_bb_pub(mv.to_sq()) != 0;
+            if capture {
+                (*ss).capture_entry = CaptureIndex::new(pos, mv, pos.threats_by(ALL_PIECES));
+            }
         }
 
         // Increment node count for each move made
@@ -3443,7 +3459,6 @@ impl Worker {
         // the history tables, which outlive the stack.
         unsafe {
             (*ss).current_move = Move::null();
-            (*ss).capture_to_attacked = false;
             // SAFETY: indices are all 0 or NO_PIECE (valid piece index)
             (*ss).continuation_history = self
                 .continuation_history()
@@ -3723,9 +3738,7 @@ impl Worker {
         // SAFETY: `ss` is a valid Stack entry with 1 entry before it; the history tables are indexed by moved/captured piece
         // (< 16), square (< 64) and PieceType (< 8); `ss-1` is passed on, and its reads down to ss-7 are covered by the 7 padding entries.
         unsafe {
-            let moved_piece = pos.moved_piece(best_move);
             let threats = pos.threats_by(ALL_PIECES);
-            let captured_piece: PieceType;
 
             let mut bonus = min(133 * depth - 85, 1379)
                 + 378 * (best_move == tt_move) as i32
@@ -3750,15 +3763,8 @@ impl Worker {
                 }
             } else {
                 // Increase stats for the best move in case it was a capture move
-                let to = best_move.to_sq();
-                let attacked = threats & square_bb_pub(to) != 0;
-                captured_piece = piece_type(pos.piece_on(to));
-                // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
-                self.capture_history
-                    .get_unchecked_mut(moved_piece as usize)
-                    .get_unchecked_mut(to as usize)
-                    .get_unchecked_mut(attacked as usize)
-                    .get_unchecked_mut(captured_piece as usize)
+                CaptureIndex::new(pos, best_move, threats)
+                    .entry_mut(&mut self.capture_history)
                     .update(bonus * 1423 / 1024);
             }
 
@@ -3778,16 +3784,8 @@ impl Worker {
 
             // Decrease stats for all non-best capture moves
             for &mv in captures_searched {
-                let mp = pos.moved_piece(mv);
-                let to = mv.to_sq();
-                let cp = piece_type(pos.piece_on(to));
-                let attacked = threats & square_bb_pub(to) != 0;
-                // SAFETY: piece is 0-15, square is 0-63, attacked is 0-1, type is 0-7.
-                self.capture_history
-                    .get_unchecked_mut(mp as usize)
-                    .get_unchecked_mut(to as usize)
-                    .get_unchecked_mut(attacked as usize)
-                    .get_unchecked_mut(cp as usize)
+                CaptureIndex::new(pos, mv, threats)
+                    .entry_mut(&mut self.capture_history)
                     .update(-malus * 1380 / 1024);
             }
         }

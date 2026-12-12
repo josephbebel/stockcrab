@@ -668,7 +668,7 @@ impl RootMove {
             mv,
             score: -VALUE_INFINITE,
             pv: vec![mv],
-            previous_pv: Vec::new(),
+            previous_pv: vec![mv],
             effort: 0,
             previous_score: -VALUE_INFINITE,
             previous_score_exact: false,

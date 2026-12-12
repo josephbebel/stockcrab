@@ -45,7 +45,7 @@
 //! Sending `quit` on the same line aborts the search and yields a bogus
 //! `depth 0 ... nodes 0` result, so keep stdin open until `bestmove` appears.
 //!
-//! Expectations last re-derived from C++ at upstream `96b1f64e` (network `nn-cffaa7088d7d`).
+//! Expectations last re-derived from C++ at upstream `feb944e2` (network `nn-6abd563d6cfa`).
 //! Each position was searched independently with stdin kept open until `bestmove`.
 
 mod common;
@@ -274,7 +274,7 @@ fn search_discovered_attack() {
         name: "Discovered Attack",
         fen: "r1bqkb1r/pppp1ppp/2n5/4p3/2BnP3/5N2/PPPP1PPP/RNBQK2R b KQkq - 0 1",
         depth: 20,
-        expected_move: "d7d5",
+        expected_move: "d8f6",
         expected_eval: Some(-100),
     };
     run_search_test(&test);
@@ -289,7 +289,7 @@ fn search_skewer() {
         name: "Skewer Tactic",
         fen: "r1bqk2r/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1 b kq - 0 1",
         depth: 20,
-        expected_move: "e8g8",
+        expected_move: "d7d6",
         expected_eval: Some(50),
     };
     run_search_test(&test);
@@ -492,7 +492,7 @@ fn search_avoid_threefold_repetition() {
         name: "Avoid Repetition when Winning",
         fen: "8/8/8/4k3/8/8/3K4/R7 w - - 0 1",
         depth: 20,
-        expected_move: "d2e3",
+        expected_move: "d2d3",
         expected_eval: Some(500),
     };
     run_search_test(&test);
@@ -530,7 +530,7 @@ fn search_pawn_structure_evaluation() {
         name: "Pawn Structure - Isolated Pawn",
         fen: "r1bqkb1r/pp1p1ppp/2n2n2/2p1p3/2P1P3/2N2N2/PP1P1PPP/R1BQKB1R w KQkq - 0 1",
         depth: 20,
-        expected_move: "d2d3",
+        expected_move: "f1e2",
         expected_eval: Some(15),
     };
     run_search_test(&test);

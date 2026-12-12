@@ -10,9 +10,9 @@ Stockcrab is a derivative work of Stockfish and is distributed under the same li
 General Public License version 3 or later. All credit for the engine and its strength belongs to
 the [Stockfish developers](AUTHORS).
 
-The current reference is Stockfish `96b1f64ec4b4bf725e6e5443fe99d14bac003f81` with
-`nn-cffaa7088d7d.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
-1,473,344 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
+The current reference is Stockfish `feb944e2d7a5549e46a7fa741422e2729b4be706` with
+`nn-6abd563d6cfa.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
+2,429,098 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
 
 ## Quickstart
 
@@ -51,18 +51,18 @@ aside before retrying.
 The NNUE network is distributed separately by Stockfish. The instructions below
 use the network pinned by this checkout. For another release, use the URL printed
 by that binary when its network is missing. Download the pinned file from
-[Stockfish's server](https://tests.stockfishchess.org/api/nn/nn-cffaa7088d7d.nnue)
+[Stockfish's server](https://tests.stockfishchess.org/api/nn/nn-6abd563d6cfa.nnue)
 (use `curl.exe` in place of `curl` in PowerShell):
 
 ```bash
-curl -fLO https://tests.stockfishchess.org/api/nn/nn-cffaa7088d7d.nnue
+curl -fLO https://tests.stockfishchess.org/api/nn/nn-6abd563d6cfa.nnue
 ```
 
 Verify that the file's SHA-256 is
-`cffaa7088d7df0b0399bab6b7cc9116f928262890d32f9d28cdfe8a118709ee4`,
-using `sha256sum nn-cffaa7088d7d.nnue` on Linux,
-`shasum -a 256 nn-cffaa7088d7d.nnue` on macOS, or
-`Get-FileHash nn-cffaa7088d7d.nnue -Algorithm SHA256` in PowerShell.
+`6abd563d6cfaffd0d648c21bfd0417a90984907ea824c45cf21da6d211a708df`,
+using `sha256sum nn-6abd563d6cfa.nnue` on Linux,
+`shasum -a 256 nn-6abd563d6cfa.nnue` on macOS, or
+`Get-FileHash nn-6abd563d6cfa.nnue -Algorithm SHA256` in PowerShell.
 Put the verified file next to the installed `stockcrab` executable. With Cargo's default
 install location, that is `~/.cargo/bin` on Unix or `%USERPROFILE%\.cargo\bin`
 on Windows. The engine also finds the network in its working directory, or you
@@ -128,7 +128,7 @@ positions to keep its worker and network loaded.
 From a source checkout with the network downloaded:
 
 ```bash
-cargo run --release --example analyze -- nn-cffaa7088d7d.nnue \
+cargo run --release --example analyze -- nn-6abd563d6cfa.nnue \
   'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1' 10
 ```
 

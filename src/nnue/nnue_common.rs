@@ -165,8 +165,6 @@ pub type FeatureIndexList = FixedList<FeatureIndexType, MAX_FEATURE_INDEXES>;
 // Matches C++ uint8_t. The feature transformer clips to [0, FT_MAX_VAL], so outputs lie in [0, 127].
 pub type TransformedFeatureType = u8;
 
-// Constants for quantization and scaling
-pub const OUTPUT_SCALE: i32 = 16;
 pub const WEIGHT_SCALE_BITS: i32 = 6;
 // Quantization reference constants. The feature-transformer clip ceiling is
 // `nnue_feature_transformer::FT_MAX_VAL`; `HIDDEN_ONE_VAL` represents the quantized

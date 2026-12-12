@@ -22,6 +22,7 @@
 //!
 //! Histories are shared between threads with atomic access.
 
+use crate::bitboard_fast::square_bb_pub;
 use crate::misc::LargePageAllocator;
 use crate::position::Position;
 use crate::types::*;
@@ -533,8 +534,59 @@ pub type LowPlyHistory = [[StatsEntry<i16, 7183>; UINT_16_HISTORY_SIZE]; LOW_PLY
 
 /// Capture history indexed by moving piece, destination, whether it is attacked,
 /// and captured piece type.
-pub type CapturePieceToHistory =
-    [[[[StatsEntry<i16, 10692>; PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB];
+pub type CapturePieceToHistory = [[[[CaptureHistoryEntry; PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB];
+
+pub type CaptureHistoryEntry = StatsEntry<i16, 10692>;
+
+/// Address of one [`CapturePieceToHistory`] entry. C++ `capture_entry()` returns a reference
+/// which `Stack` keeps across the child search; Rust keeps the indices instead, so that no
+/// pointer into the worker's table outlives other borrows of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureIndex {
+    piece: u8,
+    to: u8,
+    attacked: u8,
+    captured: u8,
+}
+
+impl CaptureIndex {
+    /// The entry of `m`, which has not yet been made on `pos`.
+    #[inline(always)]
+    pub fn new(pos: &Position, m: Move, threats: Bitboard) -> Self {
+        let to = m.to_sq();
+        Self {
+            piece: pos.moved_piece(m) as u8,
+            to: to as u8,
+            attacked: (threats & square_bb_pub(to) != 0) as u8,
+            captured: type_of(pos.piece_on(to)) as u8,
+        }
+    }
+
+    #[inline(always)]
+    pub fn entry(self, history: &CapturePieceToHistory) -> &CaptureHistoryEntry {
+        // SAFETY: the fields are only set by `new`: piece is 0-15, square is 0-63, attacked
+        // is 0-1 and type is 0-7 (and all are 0 by default).
+        unsafe {
+            history
+                .get_unchecked(self.piece as usize)
+                .get_unchecked(self.to as usize)
+                .get_unchecked(self.attacked as usize)
+                .get_unchecked(self.captured as usize)
+        }
+    }
+
+    #[inline(always)]
+    pub fn entry_mut(self, history: &mut CapturePieceToHistory) -> &mut CaptureHistoryEntry {
+        // SAFETY: as in `entry`.
+        unsafe {
+            history
+                .get_unchecked_mut(self.piece as usize)
+                .get_unchecked_mut(self.to as usize)
+                .get_unchecked_mut(self.attacked as usize)
+                .get_unchecked_mut(self.captured as usize)
+        }
+    }
+}
 
 /// PieceToHistory is like ButterflyHistory but is addressed by a move's \[piece\]\[to\]
 /// PieceToHistory is thread-shared and uses relaxed-atomic entries so that

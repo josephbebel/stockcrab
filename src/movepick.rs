@@ -420,7 +420,6 @@ impl<'a> MovePicker<'a> {
 
         for &m in ml.as_slice() {
             let to = m.to_sq();
-            let pc = pos.moved_piece(m);
             let captured = pos.piece_on(to);
 
             // For en passant moves, the captured piece is not on the destination square
@@ -437,14 +436,9 @@ impl<'a> MovePicker<'a> {
             // Score based on MVV-LVA and history - exact match to C++ movepick.cpp
             // Note: For en passant and non-capturing queen promos, captured = NoPiece,
             // so type_of(NoPiece) = NoPieceType and PIECE_VALUE[NoPiece] = 0
-            let attacked = threats & square_bb_pub(to) != 0;
-            // SAFETY: pc is 0-15, to is 0-63, attacked is 0-1 and captured type is 0-7.
+            // SAFETY: captured is a board piece, below PIECE_NB.
             let value = unsafe {
-                (**capture_history
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get_unchecked(attacked as usize)
-                    .get_unchecked(type_of(captured) as usize)) as i32
+                (**CaptureIndex::new(pos, m, threats).entry(capture_history)) as i32
                     + 7 * *PIECE_VALUE.get_unchecked(captured as usize)
             };
 

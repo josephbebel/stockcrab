@@ -232,16 +232,16 @@ fn setoption_evalfile_loads_the_named_network() {
 /// A `stop` that arrives before the first iteration starts must be answered the
 /// way C++ answers it: `output_pv` runs at root depth 0 with every root move
 /// still unsearched, so it prints depth `max(1, depth - 1)`, the fallback score
-/// 0 and the (empty) previous PV, and the bestmove is the first legal move.
+/// 0 and the previous PV (the root move alone), and the bestmove is the first legal move.
 ///
 /// `go` and `stop` are written together so that `stop` is already buffered
 /// when `go` is handled, but the search thread can still win that race and
 /// complete an iteration, so the test asserts on the first attempt in which no
 /// node was searched.
 #[test]
-fn stop_before_the_first_iteration_prints_depth_one_and_an_empty_pv() {
+fn stop_before_the_first_iteration_prints_depth_one_and_the_first_move() {
     if common::skip_without_network(
-        "stop_before_the_first_iteration_prints_depth_one_and_an_empty_pv",
+        "stop_before_the_first_iteration_prints_depth_one_and_the_first_move",
     ) {
         return;
     }
@@ -268,7 +268,11 @@ fn stop_before_the_first_iteration_prints_depth_one_and_an_empty_pv() {
             "unexpected info line: {info:?}"
         );
         let pv = info.split_once(" pv").map(|(_, pv)| pv);
-        assert_eq!(pv, Some(" "), "the pv must be empty: {info:?}");
+        assert_eq!(
+            pv,
+            Some(" a2a3"),
+            "the pv must hold the first move: {info:?}"
+        );
         assert_eq!(
             lines.last().map(|l| l.trim_end()),
             Some("bestmove a2a3"),

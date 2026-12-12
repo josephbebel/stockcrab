@@ -2,8 +2,33 @@
 
 The canonical Stockfish revision, network filename, full network checksum, and
 bench node count are pinned together in [`config/upstream.env`](../config/upstream.env).
-The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-cffaa7088d7d.nnue)
+The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-6abd563d6cfa.nnue)
 through `scripts/fetch-net.sh`.
+
+## 2026-12-12 — `96b1f64e` to `feb944e2`
+
+The depth-13 bench at Hash 16 and Threads 1 matches C++ at 2,429,098 nodes and
+all 639 normalized search records. Random standard and Chess960 positions and
+the 3-4-5 piece tablebase comparisons also match. Evaluation, search, and Syzygy
+expectations were regenerated from C++.
+
+| Upstream commit | Rust treatment |
+|---|---|
+| `ee889173` | Show a mated-in Skill Level pick as a bound, falling back on its previous score and PV if it was not searched. |
+| `28dd41c6` | C++ forward declaration cleanup. |
+| `15ee71a5` and `feb944e2` | A null move condition removed and then restored; no change. |
+| `c21ee1e9` | Remove `OUTPUT_SCALE`. |
+| `a810b925` | Add an SSE2 accumulator kernel, used on CPUs without AVX2. The previous scalar loops were not vectorized. |
+| `12e80770` | Remove the fail-high recovery depth reduction. |
+| `86b3f208` | C++ link flag change. |
+| `4b89b17c` | Remove the root depth condition on extending at the root. |
+| `d1579d70` | Use the hybrid accumulator update for block changes and more king moves. |
+| `4c3a14e8` | Order MultiPV tablebase lines by mate score once the search has proven one. |
+| `a37ad9c8` | Compute the capture history key once, before the move. `Stack` keeps the indices rather than a pointer. |
+| `a0eb0b75` | Pin `nn-6abd563d6cfa.nnue` and its full SHA-256. |
+| `298f83a9` | C++ CI workflow removal. |
+| `7924889c` | Start each root move's previous PV with the move itself. |
+| `8ba621c8` | Wait for `stop` or `ponderhit` when there are no legal moves. |
 
 ## 2026-12-01 — `cc5e425c` to `96b1f64e`
 

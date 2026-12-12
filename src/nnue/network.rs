@@ -41,7 +41,7 @@ use crate::types::{Bitboard, Color, PieceType, Value};
 use super::layers::NnzInfo;
 use super::nnue_accumulator::{AccumulatorCaches, AccumulatorStack};
 use super::nnue_architecture::{L1, LAYER_STACKS, NetworkArchitecture, RAW_LAYER_STACKS};
-use super::nnue_common::{CACHE_LINE_SIZE, OUTPUT_SCALE, TransformedFeatureType};
+use super::nnue_common::{CACHE_LINE_SIZE, TransformedFeatureType};
 use super::nnue_feature_transformer::FeatureTransformer;
 use super::nnue_misc::{EvalFile, NnueEvalTrace};
 
@@ -1139,7 +1139,7 @@ impl Network {
         )))]
         let positional = network[bucket].propagate(transformed_features_slice);
 
-        (positional / OUTPUT_SCALE) as Value
+        positional as Value
     }
 
     /// Evaluate a position and return per-bucket trace information.
@@ -1208,7 +1208,7 @@ impl Network {
                 0
             };
 
-            trace.positional[bucket] = (positional / OUTPUT_SCALE) as Value;
+            trace.positional[bucket] = positional as Value;
         }
 
         trace

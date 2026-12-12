@@ -22,8 +22,9 @@
 //! A single network feeds one combined accumulation of width `L1` (HalfKA plus
 //! threats and pawn pairs). `AccumulatorState` carries a whole `Dirties` (dirty
 //! piece, dirty threats and dirty pawn pairs), so all three are updated
-//! incrementally. King moves that stay on the same board half use a "hybrid"
-//! update that reuses the previous accumulator for the threat/pawn-pair part.
+//! incrementally. King moves and PSQ block changes that keep the king on the same
+//! board half use a "hybrid" update that reuses the previous accumulator for the
+//! threat/pawn-pair part.
 
 // SIMD kernel file: the `unsafe fn` bodies are intrinsics and raw-pointer arithmetic, so
 // wrapping every statement in its own `unsafe {}` (the edition-2024 default) would add noise
@@ -35,7 +36,7 @@ use core::ops::{Deref, DerefMut};
 use crate::bitboard_fast as bitboard;
 use crate::position::Position;
 use crate::types::{
-    Bitboard, COLOR_NB, Color, Dirties, Piece, PieceType, SQUARE_NB, Square, make_piece,
+    Bitboard, COLOR_NB, Color, Dirties, DirtyPiece, Piece, PieceType, SQUARE_NB, Square, make_piece,
 };
 
 use super::features::IndexList;
@@ -161,31 +162,26 @@ impl AccumulatorCaches {
         &mut self.entries[psq_block]
     }
 
-    /// Borrow the entries of two *distinct* king squares for one perspective at
-    /// once, the first shared and the second mutable. C++ simply takes
-    /// `const auto& oldEntry = cache[psqBlock][oldKsq][perspective]` and
-    /// `auto& newEntry = cache[psqBlock][newKsq][perspective]`; Rust needs a disjoint split.
+    /// Borrow two *distinct* `(PSQ block, king square)` entries of one perspective at
+    /// once. C++ simply takes `auto& oldEntry = cache[oldBlock][oldKsq][perspective]` and
+    /// `auto& newEntry = cache[psqBlock][ksq][perspective]`; Rust needs a disjoint split.
     #[inline]
     fn get_pair(
         &mut self,
-        psq_block: usize,
-        shared_sq: Square,
-        mut_sq: Square,
+        old: (usize, Square),
+        new: (usize, Square),
         perspective: Color,
-    ) -> (&Entry, &mut Entry) {
-        let p = perspective as usize;
-        let s = shared_sq as usize;
-        let m = mut_sq as usize;
-        debug_assert_ne!(s, m);
-        let entries = self.get(psq_block);
-
-        if s < m {
-            let (lo, hi) = entries.split_at_mut(m);
-            (&lo[s][p], &mut hi[0][p])
-        } else {
-            let (lo, hi) = entries.split_at_mut(s);
-            (&hi[0][p], &mut lo[m][p])
-        }
+    ) -> (&mut Entry, &mut Entry) {
+        let index = |(block, sq): (usize, Square)| block * SQUARE_NB + sq as usize;
+        let [old, new] = self
+            .entries
+            .as_flattened_mut()
+            .get_disjoint_mut([index(old), index(new)])
+            .expect("distinct entries");
+        (
+            &mut old[perspective as usize],
+            &mut new[perspective as usize],
+        )
     }
 }
 
@@ -330,44 +326,11 @@ impl AccumulatorStack {
         cache: &mut AccumulatorCaches,
         last_usable: usize,
     ) {
-        // Below this piece count a full refresh is cheap enough that the hybrid
-        // update is not worth it. C++ `MIN_PC_COUNT_HYBRID`.
-        const MIN_PC_COUNT_HYBRID: u32 = 15;
-
-        if self.accumulators[last_usable].computed[perspective as usize] {
+        if self.accumulators[last_usable].computed[perspective as usize]
+            || self.try_hybrid_update(perspective, pos, feature_transformer, cache, last_usable)
+        {
             self.forward_update_incremental(perspective, pos, feature_transformer, last_usable);
         } else {
-            let dirty_piece = self.latest().dirties.dirty_piece;
-
-            // For a king move that stays on the same side of the board we can
-            // reuse the previous accumulator for the threat/pawn-pair part and
-            // only fix up the PSQ part via the two Finny cache entries.
-            if self.size >= 2
-                && dirty_piece.pc == make_piece(perspective, PieceType::King)
-                && self.latest().block_before[perspective as usize] as usize
-                    == PSQFeatureSet::block(pos, perspective)
-                && self.accumulators[self.size - 2].computed[perspective as usize]
-                && bitboard::popcount(pos.pieces()) >= MIN_PC_COUNT_HYBRID
-                && matches!(
-                    (dirty_piece.from, dirty_piece.to),
-                    (Some(from), Some(to)) if ((from as i32) & 0b100) == ((to as i32) & 0b100)
-                )
-                && dirty_piece.add_sq.is_none()
-            // excludes castling
-            {
-                let idx = self.size - 1;
-                let (before, after) = self.accumulators.split_at_mut(idx);
-                update_accumulator_hybrid(
-                    perspective,
-                    pos,
-                    feature_transformer,
-                    &mut after[0],
-                    &before[idx - 1],
-                    cache,
-                );
-                return;
-            }
-
             update_accumulator_refresh_cache(
                 perspective,
                 feature_transformer,
@@ -382,10 +345,23 @@ impl AccumulatorStack {
     /// Find the earliest usable accumulator, this can either be a computed accumulator or the
     /// accumulator state just after a change that requires full refresh.
     fn find_last_usable_accumulator(&self, perspective: Color, pos: &Position) -> usize {
-        // All traversed states must use the current block.
-        let psq_block = PSQFeatureSet::block(pos, perspective);
+        self.find_last_usable_accumulator_from(
+            perspective,
+            PSQFeatureSet::block(pos, perspective),
+            self.size - 1,
+        )
+    }
 
-        for curr_idx in (1..self.size).rev() {
+    /// The same, for the state `idx` of a position with block `psq_block` (C++ overload of
+    /// `find_last_usable_accumulator`).
+    fn find_last_usable_accumulator_from(
+        &self,
+        perspective: Color,
+        psq_block: usize,
+        idx: usize,
+    ) -> usize {
+        // All traversed states must use the same block.
+        for curr_idx in (1..=idx).rev() {
             let state = &self.accumulators[curr_idx];
             if state.computed[perspective as usize] {
                 return curr_idx;
@@ -417,13 +393,34 @@ impl AccumulatorStack {
         feature_transformer: &FeatureTransformer,
         begin: usize,
     ) {
+        self.forward_update_incremental_range(
+            perspective,
+            pos.king_square(perspective),
+            PSQFeatureSet::block(pos, perspective),
+            feature_transformer,
+            begin,
+            self.size,
+        );
+
+        debug_assert!(self.latest().computed[perspective as usize]);
+    }
+
+    /// Forward incremental update of the states after `begin` and before `end` (C++ overload
+    /// of `forward_update_incremental`).
+    fn forward_update_incremental_range(
+        &mut self,
+        perspective: Color,
+        ksq: Square,
+        psq_block: usize,
+        feature_transformer: &FeatureTransformer,
+        begin: usize,
+        end: usize,
+    ) {
         debug_assert!(begin < self.accumulators.len());
+        debug_assert!(end <= self.size);
         debug_assert!(self.accumulators[begin].computed[perspective as usize]);
 
-        let ksq = pos.king_square(perspective);
-        let psq_block = PSQFeatureSet::block(pos, perspective);
-
-        for next in (begin + 1)..self.size {
+        for next in (begin + 1)..end {
             let (before, after) = self.accumulators.split_at_mut(next);
             let computed = &before[next - 1];
             let target_state = &mut after[0];
@@ -437,8 +434,6 @@ impl AccumulatorStack {
                 computed,
             );
         }
-
-        debug_assert!(self.latest().computed[perspective as usize]);
     }
 
     /// Backward incremental update.
@@ -537,6 +532,164 @@ impl AccumulatorStack {
 
         debug_assert!(self.latest().computed[Color::WHITE as usize]);
         debug_assert!(self.latest().computed[Color::BLACK as usize]);
+    }
+
+    /// Updates accumulator for a king move or a block change, and also updates the
+    /// accumulator cache for the old and new king position and block.
+    ///
+    /// The threat and pawn-pair contributions do not depend on the king bucket or the
+    /// block, so they can be carried over from the previous accumulator; only the PSQ part
+    /// has to be rebucketed. That is done by taking the (updated) Finny entry for the
+    /// current king square and block, adding the previous accumulator and subtracting the
+    /// Finny entry for the old ones adjusted to the pre-move board.
+    fn try_hybrid_update(
+        &mut self,
+        perspective: Color,
+        pos: &Position,
+        feature_transformer: &FeatureTransformer,
+        cache: &mut AccumulatorCaches,
+        idx: usize,
+    ) -> bool {
+        // Below this piece count a full refresh is cheap enough that the hybrid
+        // update is not worth it. C++ `MIN_PC_COUNT_HYBRID`.
+        const MIN_PC_COUNT_HYBRID: u32 = 15;
+
+        if idx == 0 || bitboard::popcount(pos.pieces()) < MIN_PC_COUNT_HYBRID {
+            return false;
+        }
+
+        let p = perspective as usize;
+        let dirty_piece = self.accumulators[idx].dirties.dirty_piece;
+
+        let ksq = pos.king_square(perspective);
+        let psq_block = PSQFeatureSet::block(pos, perspective);
+        let old_ksq = match dirty_piece.from {
+            Some(from) if dirty_piece.pc == make_piece(perspective, PieceType::King) => from,
+            _ => ksq,
+        };
+        let old_block = self.accumulators[idx].block_before[p] as usize;
+
+        // 0b100 is C++ `FILE_E`: the king must stay on its half of the board.
+        if ((old_ksq as i32) ^ (ksq as i32)) & 0b100 != 0
+            || (old_ksq == ksq && old_block == psq_block)
+        {
+            return false;
+        }
+
+        if !self.accumulators[idx - 1].computed[p] {
+            let begin = self.find_last_usable_accumulator_from(perspective, old_block, idx - 1);
+
+            if !self.accumulators[begin].computed[p] {
+                return false;
+            }
+
+            self.forward_update_incremental_range(
+                perspective,
+                old_ksq,
+                old_block,
+                feature_transformer,
+                begin,
+                idx,
+            );
+        }
+
+        let mut pieces = *pos.piece_array(); // Copy of the 64-byte piece array
+        let mut piece_bb = pos.pieces();
+
+        for i in ((idx + 1)..self.size).rev() {
+            undo_dirty_piece(
+                &self.accumulators[i].dirties.dirty_piece,
+                &mut pieces,
+                &mut piece_bb,
+            );
+        }
+
+        let (before, after) = self.accumulators.split_at_mut(idx);
+        let computed = &before[idx - 1];
+        let target = &mut after[0];
+
+        debug_assert!(computed.computed[p]);
+        debug_assert!(!target.computed[p]);
+
+        let mut previous_pieces = pieces;
+        let mut previous_piece_bb = piece_bb;
+        undo_dirty_piece(&dirty_piece, &mut previous_pieces, &mut previous_piece_bb);
+
+        let (old_entry, new_entry) =
+            cache.get_pair((old_block, old_ksq), (psq_block, ksq), perspective);
+        let old_psq_weights = feature_transformer.psq_weights(old_block);
+        let psq_weights = feature_transformer.psq_weights(psq_block);
+
+        // "Remove" means we need to remove them from the cache entry,
+        // "Add" means add them to the entry to get the accumulator we want.
+        let mut old_remove = IndexList::new();
+        let mut old_add = IndexList::new();
+        let mut new_remove = IndexList::new();
+        let mut new_add = IndexList::new();
+
+        append_changed_psq_indices(
+            perspective,
+            old_ksq,
+            &old_entry.pieces,
+            old_entry.piece_bb,
+            &previous_pieces,
+            previous_piece_bb,
+            &mut old_remove,
+            &mut old_add,
+        );
+        append_changed_psq_indices(
+            perspective,
+            ksq,
+            &new_entry.pieces,
+            new_entry.piece_bb,
+            &pieces,
+            piece_bb,
+            &mut new_remove,
+            &mut new_add,
+        );
+
+        // Threat and pawn-pair indices (one concatenated index space).
+        let mut thr_removed = FeatureIndexList::new();
+        let mut thr_added = FeatureIndexList::new();
+        ThreatFeatureSet::append_changed_indices(
+            perspective,
+            ksq,
+            &target.dirties.dirty_threats,
+            &mut thr_removed,
+            &mut thr_added,
+        );
+        PairFeatureSet::append_changed_indices(
+            perspective,
+            ksq,
+            &target.dirties.dirty_pawn_pairs,
+            &mut thr_removed,
+            &mut thr_added,
+        );
+
+        hybrid_combine(
+            feature_transformer,
+            old_psq_weights,
+            psq_weights,
+            old_entry,
+            new_entry,
+            &computed.accumulation[p],
+            &mut target.acc.accumulation[p],
+            &old_remove,
+            &old_add,
+            &new_remove,
+            &new_add,
+            &thr_removed,
+            &thr_added,
+        );
+
+        old_entry.pieces = previous_pieces;
+        old_entry.piece_bb = previous_piece_bb;
+        new_entry.pieces = pieces;
+        new_entry.piece_bb = piece_bb;
+
+        target.computed[p] = true;
+
+        true
     }
 }
 
@@ -705,26 +858,39 @@ mod neon {
         }
     }
 
-    /// C++ `update_accumulator_hybrid`, `#ifdef VECTOR` branch (the part that
+    /// C++ `try_hybrid_update`, `#ifdef VECTOR` branch (the part that
     /// touches the accumulations).
     pub unsafe fn hybrid_combine(
         ft: &FeatureTransformer,
+        old_psq_weights: *const i8,
         psq_weights: *const i8,
+        old_entry: &mut Entry,
         new_entry: &mut Entry,
-        old_entry: &Entry,
         from_acc: &[BiasType; L1],
         to_acc: &mut [BiasType; L1],
-        new_remove: &[u16],
-        new_add: &[u16],
         old_remove: &[u16],
         old_add: &[u16],
+        new_remove: &[u16],
+        new_add: &[u16],
         thr_removed: &[FeatureIndexType],
         thr_added: &[FeatureIndexType],
     ) {
         let from_acc = from_acc.as_ptr();
         let to_acc = to_acc.as_mut_ptr();
-        let old_acc = old_entry.accumulation.as_ptr();
+        let old_acc = old_entry.accumulation.as_mut_ptr();
         let new_acc = new_entry.accumulation.as_mut_ptr();
+
+        if !old_remove.is_empty() || !old_add.is_empty() {
+            for j in 0..NUM_TILES {
+                let off = j * TILE_HEIGHT;
+                let mut acc = load_acc_tile(old_acc.add(off));
+
+                apply_psq_features::<-1, false>(off, &mut acc, old_remove, old_psq_weights);
+                apply_psq_features::<1, false>(off, &mut acc, old_add, old_psq_weights);
+
+                store_acc_tile(old_acc.add(off), &acc);
+            }
+        }
 
         for j in 0..NUM_TILES {
             let off = j * TILE_HEIGHT;
@@ -737,16 +903,11 @@ mod neon {
 
             // Adding the old accumulator adds (most of) the threat and pawn-pair
             // weights we need, but also a whole bunch of PSQ weights for the
-            // wrong king bucket, which the old cache entry removes again.
+            // wrong king bucket or block, which the old cache entry removes again.
             for (k, a) in acc.iter_mut().enumerate() {
                 *a = vaddq_s16(*a, vld1q_s16(from_acc.add(off + k * 8)));
                 *a = vsubq_s16(*a, vld1q_s16(old_acc.add(off + k * 8)));
             }
-
-            // ... then we adjust. The signs are inverted: the old cache entry's
-            // contribution is being undone.
-            apply_psq_features::<1, false>(off, &mut acc, old_remove, psq_weights);
-            apply_psq_features::<-1, false>(off, &mut acc, old_add, psq_weights);
 
             apply_threat_features::<-1>(off, &mut acc, thr_removed, ft);
             apply_threat_features::<1>(off, &mut acc, thr_added, ft);
@@ -1222,22 +1383,48 @@ mod x86 {
             #[target_feature(enable = $features)]
             pub unsafe fn $hybrid_combine(
                 ft: &FeatureTransformer,
+                old_psq_base: *const i8,
                 psq_base: *const i8,
+                old_entry: &mut Entry,
                 new_entry: &mut Entry,
-                old_entry: &Entry,
                 from_acc: &[BiasType; L1],
                 to_acc: &mut [BiasType; L1],
-                new_remove: &[u16],
-                new_add: &[u16],
                 old_remove: &[u16],
                 old_add: &[u16],
+                new_remove: &[u16],
+                new_add: &[u16],
                 thr_removed: &[FeatureIndexType],
                 thr_added: &[FeatureIndexType],
             ) {
                 let from_acc = from_acc.as_ptr();
                 let to_acc = to_acc.as_mut_ptr();
-                let old_acc = old_entry.accumulation.as_ptr();
+                let old_acc = old_entry.accumulation.as_mut_ptr();
                 let new_acc = new_entry.accumulation.as_mut_ptr();
+
+                if !old_remove.is_empty() || !old_add.is_empty() {
+                    for off in (0..L1).step_by($tile_height) {
+                        let mut regs = [$zero(); $num_regs];
+                        for k in 0..$num_regs {
+                            regs[k] = $load(old_acc.add(off + k * $lanes) as *const $vec);
+                        }
+                        fused_combined_features!(
+                            $apply_pair,
+                            $apply_features,
+                            $apply_diff,
+                            $apply_single,
+                            off,
+                            &mut regs,
+                            psq_index_rows!(old_remove, old_psq_base, off),
+                            &[],
+                            psq_index_rows!(old_add, old_psq_base, off),
+                            &[],
+                            ft,
+                        );
+                        for k in 0..$num_regs {
+                            $store(old_acc.add(off + k * $lanes) as *mut $vec, regs[k]);
+                        }
+                    }
+                }
 
                 for off in (0..L1).step_by($tile_height) {
                     let mut regs = [$zero(); $num_regs];
@@ -1261,7 +1448,7 @@ mod x86 {
                         $store(new_acc.add(off + k * $lanes) as *mut $vec, regs[k]);
                         // Adding the old accumulator adds (most of) the threat and pawn-pair
                         // weights we need, but also a whole bunch of PSQ weights for the wrong
-                        // king bucket, which the old cache entry removes again.
+                        // king bucket or block, which the old cache entry removes again.
                         regs[k] = $add16(
                             regs[k],
                             $load(from_acc.add(off + k * $lanes) as *const $vec),
@@ -1269,20 +1456,15 @@ mod x86 {
                         regs[k] =
                             $sub16(regs[k], $load(old_acc.add(off + k * $lanes) as *const $vec));
                     }
-                    // ... then we adjust
-                    // The old entry's removed psq features have to be added back, its added ones removed
-                    fused_combined_features!(
-                        $apply_pair,
-                        $apply_features,
-                        $apply_diff,
-                        $apply_single,
-                        off,
+                    $apply_features::<-1>(
                         &mut regs,
-                        psq_index_rows!(old_add, psq_base, off),
                         thr_removed,
-                        psq_index_rows!(old_remove, psq_base, off),
+                        ft.threat_and_pp_weights.as_ptr().add(off),
+                    );
+                    $apply_features::<1>(
+                        &mut regs,
                         thr_added,
-                        ft,
+                        ft.threat_and_pp_weights.as_ptr().add(off),
                     );
                     for k in 0..$num_regs {
                         $store(to_acc.add(off + k * $lanes) as *mut $vec, regs[k]);
@@ -1335,6 +1517,47 @@ mod x86 {
                 }
             }
         };
+    }
+
+    /// The SSE2 baseline of `$apply_features_to_acc`, for CPUs without AVX2 (C++
+    /// `apply_feature_single`, plain SSE2 branch). The rows are in file order here.
+    pub unsafe fn apply_features_to_acc_sse2<const SIGN: i32>(
+        acc: &mut [BiasType; L1],
+        indices: &[u16],
+        weights: *const i8,
+    ) {
+        const NUM_REGS: usize = 8;
+        const TILE_HEIGHT: usize = NUM_REGS * 8;
+        const { assert!(L1.is_multiple_of(TILE_HEIGHT)) };
+
+        let zero = _mm_setzero_si128();
+        let acc_ptr = acc.as_mut_ptr();
+        for off in (0..L1).step_by(TILE_HEIGHT) {
+            let mut regs = [zero; NUM_REGS];
+            for k in 0..NUM_REGS {
+                regs[k] = _mm_loadu_si128(acc_ptr.add(off + k * 8) as *const __m128i);
+            }
+            for &index in indices {
+                let row = weights.add(index as usize * L1 + off);
+                for k in (0..NUM_REGS).step_by(2) {
+                    let weight = _mm_loadu_si128(row.add(k * 8) as *const __m128i);
+                    // One compare gives the sign bytes for both halves
+                    let signs = _mm_cmpgt_epi8(zero, weight);
+                    let lo = _mm_unpacklo_epi8(weight, signs);
+                    let hi = _mm_unpackhi_epi8(weight, signs);
+                    if SIGN == 1 {
+                        regs[k] = _mm_add_epi16(regs[k], lo);
+                        regs[k + 1] = _mm_add_epi16(regs[k + 1], hi);
+                    } else {
+                        regs[k] = _mm_sub_epi16(regs[k], lo);
+                        regs[k + 1] = _mm_sub_epi16(regs[k + 1], hi);
+                    }
+                }
+            }
+            for k in 0..NUM_REGS {
+                _mm_storeu_si128(acc_ptr.add(off + k * 8) as *mut __m128i, regs[k]);
+            }
+        }
     }
 
     define_fused_x86_path!(
@@ -1434,6 +1657,15 @@ fn apply_psq_features<const SIGN: i32>(
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of the x86-64 baseline. `acc` is a fixed `[i16; L1]` walked in
+    // tiles that divide `L1`, and every index in `list` is a PSQ feature with a row in
+    // the table, as above; all accesses are unaligned.
+    unsafe {
+        x86::apply_features_to_acc_sse2::<SIGN>(acc, list, psq_weights.as_ptr())
+    };
+
+    #[cfg(not(target_arch = "x86_64"))]
     for &index in list {
         let index = index as usize;
         let offset = L1 * index;
@@ -1487,6 +1719,15 @@ fn apply_threat_features<const SIGN: i32>(
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of the x86-64 baseline. `acc` is a fixed `[i16; L1]` walked in
+    // tiles that divide `L1`, and every index in `list` is a threat/pawn-pair feature with a row in
+    // the table, as above; all accesses are unaligned.
+    unsafe {
+        x86::apply_features_to_acc_sse2::<SIGN>(acc, list, ft.threat_and_pp_weights.as_ptr())
+    };
+
+    #[cfg(not(target_arch = "x86_64"))]
     for &index in list {
         let index = index as usize;
         let offset = L1 * index;
@@ -1599,22 +1840,23 @@ fn apply_combined(
     }
 }
 
-/// Rebucket the PSQ part of a king-move accumulator update, and bring the
-/// Finny entry of the new king square up to date along the way.
+/// Rebucket the PSQ part of a king-move or block-change accumulator update, and bring
+/// the Finny entries of the old and new king square and block up to date along the way.
 ///
-/// Port of the accumulation half of C++ `update_accumulator_hybrid`.
+/// Port of the accumulation half of C++ `try_hybrid_update`.
 #[inline(never)]
 fn hybrid_combine(
     feature_transformer: &FeatureTransformer,
+    old_psq_weights: &[WeightType],
     psq_weights: &[WeightType],
+    old_entry: &mut Entry,
     new_entry: &mut Entry,
-    old_entry: &Entry,
     from_acc: &[BiasType; L1],
     to_acc: &mut [BiasType; L1],
-    new_remove: &[u16],
-    new_add: &[u16],
     old_remove: &[u16],
     old_add: &[u16],
+    new_remove: &[u16],
+    new_add: &[u16],
     thr_removed: &[FeatureIndexType],
     thr_added: &[FeatureIndexType],
 ) {
@@ -1623,15 +1865,16 @@ fn hybrid_combine(
     unsafe {
         neon::hybrid_combine(
             feature_transformer,
+            old_psq_weights.as_ptr(),
             psq_weights.as_ptr(),
-            new_entry,
             old_entry,
+            new_entry,
             from_acc,
             to_acc,
-            new_remove,
-            new_add,
             old_remove,
             old_add,
+            new_remove,
+            new_add,
             thr_removed,
             thr_added,
         );
@@ -1650,15 +1893,16 @@ fn hybrid_combine(
             unsafe {
                 x86::hybrid_combine_avx512(
                     feature_transformer,
+                    old_psq_weights.as_ptr(),
                     psq_weights.as_ptr(),
-                    new_entry,
                     old_entry,
+                    new_entry,
                     from_acc,
                     to_acc,
-                    new_remove,
-                    new_add,
                     old_remove,
                     old_add,
+                    new_remove,
+                    new_add,
                     thr_removed,
                     thr_added,
                 );
@@ -1675,15 +1919,16 @@ fn hybrid_combine(
             unsafe {
                 x86::hybrid_combine_avx2(
                     feature_transformer,
+                    old_psq_weights.as_ptr(),
                     psq_weights.as_ptr(),
-                    new_entry,
                     old_entry,
+                    new_entry,
                     from_acc,
                     to_acc,
-                    new_remove,
-                    new_add,
                     old_remove,
                     old_add,
+                    new_remove,
+                    new_add,
                     thr_removed,
                     thr_added,
                 );
@@ -1691,7 +1936,11 @@ fn hybrid_combine(
             return;
         }
 
-        // Bring the cache entry of the new king square up to date with the position.
+        // Bring the cache entry of the old king square and block up to the pre-move board.
+        apply_psq_features::<-1>(&mut old_entry.accumulation, old_remove, old_psq_weights);
+        apply_psq_features::<1>(&mut old_entry.accumulation, old_add, old_psq_weights);
+
+        // And that of the new king square and block up to the current one.
         apply_psq_features::<-1>(&mut new_entry.accumulation, new_remove, psq_weights);
         apply_psq_features::<1>(&mut new_entry.accumulation, new_add, psq_weights);
 
@@ -1699,16 +1948,11 @@ fn hybrid_combine(
 
         // Adding the old accumulator adds (most of) the threat and pawn-pair weights
         // that we need, but also a whole bunch of PSQ weights for the wrong king
-        // bucket, which we remove via the old cache entry (and then adjust).
+        // bucket or block, which we remove via the old cache entry.
         for j in 0..L1 {
             to_acc[j] += from_acc[j];
             to_acc[j] -= old_entry.accumulation[j];
         }
-
-        // The signs are inverted here: the old cache entry's contribution is being
-        // undone, so what it "removed" has to be added back and vice versa.
-        apply_psq_features::<1>(to_acc, old_remove, psq_weights);
-        apply_psq_features::<-1>(to_acc, old_add, psq_weights);
 
         apply_threat_features::<-1>(to_acc, thr_removed, feature_transformer);
         apply_threat_features::<1>(to_acc, thr_added, feature_transformer);
@@ -2121,126 +2365,30 @@ fn append_changed_psq_indices(
     );
 }
 
-/// Update the accumulator for a king move that stays on the same board half,
-/// and update the accumulator cache for the new king position along the way.
-///
-/// Port of the C++ `update_accumulator_hybrid`; the accumulation kernels are dispatched in
-/// `hybrid_combine`.
-///
-/// The threat and pawn-pair contributions do not depend on the king bucket, so
-/// they can be carried over from the previous accumulator; only the PSQ part
-/// has to be rebucketed. That is done by taking the (updated) Finny entry for the
-/// new king square, adding the previous accumulator and subtracting the Finny
-/// entry for the old king square adjusted to the pre-move board.
-fn update_accumulator_hybrid(
-    perspective: Color,
-    pos: &Position,
-    feature_transformer: &FeatureTransformer,
-    target: &mut AccumulatorState,
-    computed: &AccumulatorState,
-    cache: &mut AccumulatorCaches,
+/// Take the move described by `dirty_piece` back from a piece array and its occupancy.
+fn undo_dirty_piece(
+    dirty_piece: &DirtyPiece,
+    pieces: &mut [Piece; SQUARE_NB],
+    piece_bb: &mut Bitboard,
 ) {
-    let p = perspective as usize;
-    let dirty_piece = target.dirties.dirty_piece;
-
-    debug_assert_eq!(dirty_piece.pc, make_piece(perspective, PieceType::King));
-    let (Some(old_ksq), Some(new_ksq)) = (dirty_piece.from, dirty_piece.to) else {
-        unreachable!("a king move has both from and to");
-    };
-    debug_assert_eq!((old_ksq as i32) & 0b100, (new_ksq as i32) & 0b100);
-    debug_assert!(computed.computed[p]);
-    debug_assert!(!target.computed[p]);
-
-    debug_assert_ne!(old_ksq, new_ksq);
-
-    let current_pieces = pos.piece_array();
-    let mut previous_pieces = *current_pieces; // Copy of the 64-byte piece array; modified below.
-
-    let mut previous_piece_bb = pos.pieces();
-
-    debug_assert_eq!(previous_pieces[new_ksq as usize], dirty_piece.pc);
-
-    if dirty_piece.remove_sq.is_some() {
-        debug_assert_eq!(dirty_piece.remove_sq, Some(new_ksq));
-        previous_pieces[new_ksq as usize] = dirty_piece.remove_pc;
-    } else {
-        previous_pieces[new_ksq as usize] = Piece::NoPiece;
-        previous_piece_bb &= !bitboard::square_bb_pub(new_ksq);
+    if let Some(to) = dirty_piece.to {
+        pieces[to as usize] = Piece::NoPiece;
+        *piece_bb &= !bitboard::square_bb_pub(to);
     }
 
-    debug_assert_eq!(previous_pieces[old_ksq as usize], Piece::NoPiece);
-    previous_pieces[old_ksq as usize] = make_piece(perspective, PieceType::King);
-    previous_piece_bb |= bitboard::square_bb_pub(old_ksq);
+    if let Some(add_sq) = dirty_piece.add_sq {
+        pieces[add_sq as usize] = Piece::NoPiece;
+        *piece_bb &= !bitboard::square_bb_pub(add_sq);
+    }
 
-    let psq_block = PSQFeatureSet::block(pos, perspective);
-    let (old_entry, new_entry) = cache.get_pair(psq_block, old_ksq, new_ksq, perspective);
-    let psq_weights = feature_transformer.psq_weights(psq_block);
+    if let Some(remove_sq) = dirty_piece.remove_sq {
+        pieces[remove_sq as usize] = dirty_piece.remove_pc;
+        *piece_bb |= bitboard::square_bb_pub(remove_sq);
+    }
 
-    // "Remove" means we need to remove them from the cache entry,
-    // "Add" means add them to the entry to get the accumulator we want.
-    let mut old_remove = IndexList::new();
-    let mut old_add = IndexList::new();
-    let mut new_remove = IndexList::new();
-    let mut new_add = IndexList::new();
-
-    append_changed_psq_indices(
-        perspective,
-        old_ksq,
-        &old_entry.pieces,
-        old_entry.piece_bb,
-        &previous_pieces,
-        previous_piece_bb,
-        &mut old_remove,
-        &mut old_add,
-    );
-    append_changed_psq_indices(
-        perspective,
-        new_ksq,
-        &new_entry.pieces,
-        new_entry.piece_bb,
-        current_pieces,
-        pos.pieces(),
-        &mut new_remove,
-        &mut new_add,
-    );
-
-    // Threat and pawn-pair indices (one concatenated index space).
-    let mut thr_removed = FeatureIndexList::new();
-    let mut thr_added = FeatureIndexList::new();
-    ThreatFeatureSet::append_changed_indices(
-        perspective,
-        new_ksq,
-        &target.dirties.dirty_threats,
-        &mut thr_removed,
-        &mut thr_added,
-    );
-    PairFeatureSet::append_changed_indices(
-        perspective,
-        new_ksq,
-        &target.dirties.dirty_pawn_pairs,
-        &mut thr_removed,
-        &mut thr_added,
-    );
-
-    hybrid_combine(
-        feature_transformer,
-        psq_weights,
-        new_entry,
-        old_entry,
-        &computed.accumulation[p],
-        &mut target.acc.accumulation[p],
-        &new_remove,
-        &new_add,
-        &old_remove,
-        &old_add,
-        &thr_removed,
-        &thr_added,
-    );
-
-    new_entry.pieces.copy_from_slice(current_pieces);
-    new_entry.piece_bb = pos.pieces();
-
-    target.computed[p] = true;
+    let from = dirty_piece.from.expect("a move has an origin");
+    pieces[from as usize] = dirty_piece.pc;
+    *piece_bb |= bitboard::square_bb_pub(from);
 }
 
 /// Refresh the PSQ part of the accumulator from the Finny cache entry, then
@@ -2426,7 +2574,20 @@ mod tests {
                 want_after_threats[j] -= ft.threat_and_pp_weights[index * L1 + j] as i16;
             }
         }
-        // The kernels read the rows in the load-time (widening pair) order.
+        // The SSE2 kernel reads the rows in file order.
+        let mut sse2_acc = [17i16; L1];
+        // SAFETY: SSE2 is the x86-64 baseline and the three rows are within both tables.
+        unsafe {
+            x86::apply_features_to_acc_sse2::<1>(&mut sse2_acc, &psq_indices, ft.weights.as_ptr());
+            assert_eq!(sse2_acc, want_acc);
+            x86::apply_features_to_acc_sse2::<-1>(
+                &mut sse2_acc,
+                &threat_indices,
+                ft.threat_and_pp_weights.as_ptr(),
+            );
+        }
+        assert_eq!(sse2_acc, want_after_threats);
+        // The other kernels read the rows in the load-time (widening pair) order.
         FeatureTransformer::permute_widening_pairs(
             &mut ft.weights,
             &mut ft.threat_and_pp_weights,
@@ -2526,11 +2687,18 @@ mod tests {
                 let at = block_base + r as usize * L1;
                 ft.weights[at..at + L1].copy_from_slice(&permuted(w));
             }
+            // The old entry of a hybrid update may be in another PSQ block.
+            for (&r, w) in psq_rows.iter().zip(psq_w.iter().rev()) {
+                let at = r as usize * L1;
+                ft.weights[at..at + L1].copy_from_slice(&permuted(w));
+            }
             for (&r, w) in thr_rows.iter().zip(&thr_w) {
                 let at = r as usize * L1;
                 ft.threat_and_pp_weights[at..at + L1].copy_from_slice(&permuted(w));
             }
             let psq_base = ft.psq_weights(PSQ_BLOCK).as_ptr();
+            let old_psq_base = ft.psq_weights(0).as_ptr();
+            let old_psq_w: Vec<Vec<i8>> = psq_w.iter().rev().cloned().collect();
 
             for _ in 0..300 {
                 // Incremental update: one or two PSQ rows of each sign.
@@ -2576,15 +2744,16 @@ mod tests {
                 let mut want_entry = new_entry.accumulation;
                 apply(&mut want_entry, nr, &psq_rows, &psq_w, -1);
                 apply(&mut want_entry, na, &psq_rows, &psq_w, 1);
+                let mut want_old_entry = old_entry.accumulation;
+                apply(&mut want_old_entry, or, &psq_rows, &old_psq_w, -1);
+                apply(&mut want_old_entry, oa, &psq_rows, &old_psq_w, 1);
                 let mut want_to = want_entry;
                 for j in 0..L1 {
                     want_to[j] = want_to[j]
                         .wrapping_add(from_acc[j])
-                        .wrapping_sub(old_entry.accumulation[j]);
+                        .wrapping_sub(want_old_entry[j]);
                 }
-                apply(&mut want_to, oa, &psq_rows, &psq_w, -1);
                 apply(&mut want_to, &tr, &thr_rows, &thr_w, -1);
-                apply(&mut want_to, or, &psq_rows, &psq_w, 1);
                 apply(&mut want_to, &ta, &thr_rows, &thr_w, 1);
                 let mut to_acc = [0i16; L1];
                 // SAFETY: as above.
@@ -2592,36 +2761,42 @@ mod tests {
                     if name == "avx2" {
                         x86::hybrid_combine_avx2(
                             &ft,
+                            old_psq_base,
                             psq_base,
+                            &mut old_entry,
                             &mut new_entry,
-                            &old_entry,
                             &from_acc,
                             &mut to_acc,
-                            nr,
-                            na,
                             or,
                             oa,
+                            nr,
+                            na,
                             &tr,
                             &ta,
                         );
                     } else {
                         x86::hybrid_combine_avx512(
                             &ft,
+                            old_psq_base,
                             psq_base,
+                            &mut old_entry,
                             &mut new_entry,
-                            &old_entry,
                             &from_acc,
                             &mut to_acc,
-                            nr,
-                            na,
                             or,
                             oa,
+                            nr,
+                            na,
                             &tr,
                             &ta,
                         );
                     }
                 }
                 assert_eq!(new_entry.accumulation, want_entry, "{name} hybrid entry");
+                assert_eq!(
+                    old_entry.accumulation, want_old_entry,
+                    "{name} hybrid old entry"
+                );
                 assert_eq!(to_acc, want_to, "{name} hybrid");
 
                 let mut entry = Entry::default();

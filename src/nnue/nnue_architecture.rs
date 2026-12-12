@@ -22,7 +22,7 @@
 //! A single `NetworkArchitecture` (L1 = 1024, L2 = 32, L3 = 32). `fc_0` feeds `ac_sqr_0`
 //! and `ac_0`; `fc_1` feeds `ac_sqr_1` and `ac_1`; `fc_2` reads all four activation
 //! outputs. A skip connection from the last two `fc_0` outputs is added to the `fc_2`
-//! output, and the final output is rescaled so that 1.0 maps to `600 * OUTPUT_SCALE` (see
+//! output, and the final output is rescaled so that 1.0 maps to `600` (see
 //! `propagate_impl`).
 
 use std::io::{Read, Write};
@@ -33,9 +33,7 @@ use super::features::{FullThreats, K32H3, PP_3Wide};
 use super::layers::{
     AffineTransform, AffineTransformSparseInput, ClippedReLU, NnzInfo, SqrClippedReLU,
 };
-use super::nnue_common::{
-    HIDDEN_ONE_VAL, IndexType, OUTPUT_SCALE, TransformedFeatureType, WEIGHT_SCALE_BITS,
-};
+use super::nnue_common::{HIDDEN_ONE_VAL, IndexType, TransformedFeatureType, WEIGHT_SCALE_BITS};
 
 // Input features used in evaluation function
 // PSQ features (piece-square): K32H3 (SFNNv19)
@@ -331,9 +329,9 @@ impl NetworkArchitecture {
         fwd_out += skip_0;
 
         // fwd_out is such that 1.0 is equal to HIDDEN_ONE_VAL*(1<<WEIGHT_SCALE_BITS)*2 in
-        // quantized form, but we want 1.0 to be equal to 600*OUTPUT_SCALE.
+        // quantized form, but we want 1.0 to be equal to 600.
         // Cast to i64 to make overflow impossible.
-        const MULTIPLIER: i64 = 600 * OUTPUT_SCALE as i64;
+        const MULTIPLIER: i64 = 600;
         const DENOMINATOR: i64 = HIDDEN_ONE_VAL as i64 * (1i64 << WEIGHT_SCALE_BITS) * 2;
 
         (fwd_out as i64 * MULTIPLIER / DENOMINATOR) as i32

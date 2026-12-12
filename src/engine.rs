@@ -1420,10 +1420,10 @@ pub(crate) mod tests {
     }
 
     /// C++ `output_pv` for a search stopped before its first iteration: the root
-    /// move falls back on its previous score and previous PV, neither of which
-    /// exists yet, so the line reads depth 1, score 0 and an empty PV.
+    /// move falls back on its previous score, which does not exist yet, and its
+    /// previous PV, which holds the move itself, so the line reads depth 1 and score 0.
     #[test]
-    fn unsearched_root_move_prints_depth_one_and_an_empty_pv() {
+    fn unsearched_root_move_prints_depth_one_and_its_move() {
         let mut engine = Engine::new(None);
         engine.set_option("name NumaPolicy value none");
         let (send, receive) = std::sync::mpsc::channel();
@@ -1449,7 +1449,7 @@ pub(crate) mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         assert_eq!(info.depth, 1);
-        assert_eq!(info.pv, "");
+        assert_eq!(info.pv, "a2a3");
         assert_eq!(main.root_moves[0].pv.len(), 1);
         *main_thread.worker().lock().unwrap() = Some(main);
     }
