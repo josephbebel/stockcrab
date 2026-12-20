@@ -112,6 +112,42 @@ impl NumaReplicatedAccessToken {
     }
 }
 
+/// C++ `get_hardware_concurrency` (numa.h): every online processor, whatever this process's
+/// affinity or CPU quota. `std::thread::available_parallelism` shrinks under both, which would
+/// make the NUMA code treat existing CPUs as missing.
+pub fn get_hardware_concurrency() -> usize {
+    let fallback = || std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf` has no preconditions; a negative result means "unknown".
+        let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if online > 0 {
+            online as usize
+        } else {
+            fallback()
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            ALL_PROCESSOR_GROUPS, GetActiveProcessorCount,
+        };
+        // Count the processors of every processor group, not only the first one's.
+        // SAFETY: `GetActiveProcessorCount` has no preconditions; it returns 0 on failure.
+        let all = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        fallback().max(all)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fallback()
+    }
+}
+
+/// C++ `SYSTEM_THREADS_NB`.
+fn system_threads_nb() -> usize {
+    get_hardware_concurrency().max(1)
+}
+
 /// NUMA configuration with platform-specific binding
 #[derive(Clone, Debug)]
 pub struct NumaConfig {
@@ -266,11 +302,8 @@ impl NumaConfig {
     /// C++ default-constructed `NumaConfig` (`NumaPolicy=none`): every CPU in a
     /// single node and no custom affinity, so threads are never bound.
     pub fn single_node() -> Self {
-        let count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
         Self {
-            nodes: vec![(0..count).collect()],
+            nodes: vec![(0..system_threads_nb()).collect()],
             custom_affinity: false,
         }
     }
@@ -402,22 +435,15 @@ impl NumaConfig {
             if !nodes.is_empty() {
                 return nodes;
             }
-            let cpus: Vec<usize> =
-                allowed
-                    .map(|set| set.into_iter().collect())
-                    .unwrap_or_else(|| {
-                        (0..std::thread::available_parallelism()
-                            .map(|n| n.get())
-                            .unwrap_or(1))
-                            .collect()
-                    });
+            let cpus: Vec<usize> = allowed
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_else(|| (0..system_threads_nb()).collect());
             vec![cpus]
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = respect_affinity;
-            let count = std::thread::available_parallelism().map_or(1, |n| n.get());
-            vec![(0..count).collect()]
+            vec![(0..system_threads_nb()).collect()]
         }
     }
 
@@ -2585,6 +2611,29 @@ mod tests {
         );
         helper.score = 200;
         assert_eq!(select_best_result(&[(0, main), (1, helper)]), 1);
+    }
+
+    /// Like C++ `get_hardware_concurrency`, the CPU count behind the NUMA fallbacks ignores the
+    /// thread's affinity, so `NumaPolicy` still accepts CPUs outside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardware_concurrency_ignores_the_affinity_mask() {
+        use nix::sched::{CpuSet, sched_setaffinity};
+        use nix::unistd::Pid;
+
+        let online = get_hardware_concurrency();
+        let allowed = NumaConfig::linux_allowed_cpus().expect("read affinity");
+        let cpu = *allowed.iter().next_back().unwrap();
+        std::thread::spawn(move || {
+            let mut set = CpuSet::new();
+            set.set(cpu).unwrap();
+            sched_setaffinity(Pid::from_raw(0), &set).unwrap();
+            assert_eq!(std::thread::available_parallelism().unwrap().get(), 1);
+            assert_eq!(get_hardware_concurrency(), online);
+        })
+        .join()
+        .unwrap();
+        assert!(online >= allowed.len());
     }
 
     #[cfg(target_os = "linux")]

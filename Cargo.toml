@@ -46,7 +46,7 @@ libc = "0.2.175"
 nix = { version = "0.31", features = ["fs", "poll", "sched", "socket", "uio", "user"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.59", features = ["Win32_Globalization", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Criterion 0.8 adds a C build dependency. Keep cross-target checks Rust-only.
