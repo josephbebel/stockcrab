@@ -277,10 +277,21 @@ impl NumaConfig {
 
     /// C++ `NumaConfig::from_string`: `:` separates NUMA nodes, `,` separates CPU
     /// indices and `a-b` is an inclusive range, e.g. `0-15,128-143:16-31`.
-    /// Returns `None` if no node could be parsed or a CPU is assigned twice.
-    /// Like C++, unparsable items (and ranges of 2^20 CPUs or more) are skipped, and a node
-    /// with no valid index does not count.
+    /// Returns `None` if no node could be parsed, a CPU is assigned twice or a CPU does not
+    /// exist on this system. Like C++, unparsable items (and ranges of 2^20 CPUs or more) are
+    /// skipped, and a node with no valid index does not count.
     pub fn from_string(s: &str) -> Option<Self> {
+        // Binding a thread to processors that do not exist would fail
+        let system_cpus: std::collections::HashSet<usize> = Self::detect_cpu_topology(false)
+            .into_iter()
+            .flatten()
+            .collect();
+
+        Self::from_string_with(s, |cpu| system_cpus.contains(&cpu))
+    }
+
+    /// [`Self::from_string`], accepting the CPUs for which `exists` holds.
+    fn from_string_with(s: &str, exists: impl Fn(usize) -> bool) -> Option<Self> {
         let mut nodes: Vec<Vec<usize>> = Vec::new();
         let mut assigned = std::collections::HashSet::new();
         for node_str in crate::misc::split(s, ":") {
@@ -289,7 +300,7 @@ impl NumaConfig {
                 continue;
             }
             for &cpu in &cpus {
-                if !assigned.insert(cpu) {
+                if !exists(cpu) || !assigned.insert(cpu) {
                     return None;
                 }
             }
@@ -680,6 +691,66 @@ impl RootMove {
             sel_depth: 0,
             tb_rank: 0,
             tb_score: VALUE_NONE,
+        }
+    }
+
+    /// Record a new score and PV from a search of this move: the child's PV `child_pv` follows
+    /// the move itself.
+    pub fn update_pv(
+        &mut self,
+        value: Value,
+        alpha: Value,
+        beta: Value,
+        selective_depth: i32,
+        child_pv: &[Move],
+    ) {
+        self.score = value;
+        self.uci_score = value.clamp(alpha, beta);
+        self.inexact_lower = value >= beta;
+        self.inexact_upper = value <= alpha;
+        self.sel_depth = selective_depth;
+
+        self.pv.truncate(1);
+        self.pv.extend_from_slice(child_pv);
+    }
+
+    /// Fold the score of a search of this move that took `nodes_searched` nodes into the
+    /// running averages that size the aspiration window.
+    pub fn update_statistics(&mut self, value: Value, nodes_searched: u64) {
+        let previous_effort = self.effort.max(1);
+        self.effort += nodes_searched;
+
+        // Exponential moving average parameters for root move
+        const SCALE: u64 = 32;
+        const CHI_NUMERATOR: u64 = 3;
+        const CHI_DENOMINATOR: u64 = 2; // Chi = 3/2 = 1.5
+        const MIN_WEIGHT: u64 = 12; // 37.5% minimum weight
+        const MAX_WEIGHT: u64 = 24; // 75% maximum weight
+
+        let w = ((SCALE * nodes_searched * CHI_DENOMINATOR)
+            / (nodes_searched * CHI_DENOMINATOR + CHI_NUMERATOR * previous_effort))
+            .clamp(MIN_WEIGHT, MAX_WEIGHT);
+        let w_mss = w.min(16);
+        let v2 = value as i64 * value.abs() as i64;
+
+        // The following expressions intentionally use wrapping u64 arithmetic
+        // to bit-for-bit match C++ (int * unsigned long) semantics.
+        if self.average_score == -VALUE_INFINITE {
+            self.average_score = value;
+        } else {
+            self.average_score = ((value as u64)
+                .wrapping_mul(w)
+                .wrapping_add((self.average_score as u64).wrapping_mul(SCALE - w))
+                / SCALE) as i32;
+        }
+
+        if self.mean_squared_score == -VALUE_INFINITE * VALUE_INFINITE {
+            self.mean_squared_score = value * value.abs();
+        } else {
+            self.mean_squared_score = ((v2 as u64)
+                .wrapping_mul(w_mss)
+                .wrapping_add((self.mean_squared_score as i64 as u64).wrapping_mul(SCALE - w_mss))
+                / SCALE) as i32;
         }
     }
 
@@ -2362,7 +2433,7 @@ mod tests {
 
     #[test]
     fn numa_config_from_string_matches_cpp_syntax() {
-        let cfg = NumaConfig::from_string("0-3,8:4-7").expect("valid config");
+        let cfg = NumaConfig::from_string_with("0-3,8:4-7", |_| true).expect("valid config");
         assert_eq!(cfg.num_numa_nodes(), 2);
         assert_eq!(cfg.num_cpus_in_numa_node(0), 5);
         assert_eq!(cfg.num_cpus_in_numa_node(1), 4);
@@ -2374,11 +2445,17 @@ mod tests {
 
     #[test]
     fn numa_config_from_string_rejects_invalid_input() {
-        assert!(NumaConfig::from_string("").is_none());
-        assert!(NumaConfig::from_string("abc").is_none());
-        assert!(NumaConfig::from_string("3-1").is_none());
+        let parse = |s| NumaConfig::from_string_with(s, |_| true);
+        assert!(parse("").is_none());
+        assert!(parse("abc").is_none());
+        assert!(parse("3-1").is_none());
         // CPU 2 assigned to two nodes.
-        assert!(NumaConfig::from_string("0-2:2-4").is_none());
+        assert!(parse("0-2:2-4").is_none());
+        // A range ending at the largest index ends.
+        assert!(parse(&format!("{}-{}", usize::MAX - 1, usize::MAX)).is_some());
+        // CPU 5 does not exist.
+        assert!(NumaConfig::from_string_with("0-7", |cpu| cpu != 5).is_none());
+        assert!(NumaConfig::from_string("999999").is_none());
     }
 
     #[test]
@@ -2395,7 +2472,7 @@ mod tests {
 
     #[test]
     fn numa_distribution_fills_nodes_proportionally() {
-        let cfg = NumaConfig::from_string("0-3:4-11").unwrap();
+        let cfg = NumaConfig::from_string_with("0-3:4-11", |_| true).unwrap();
         let dist = cfg.distribute_threads_among_numa_nodes(12);
         let on = |n: usize| dist.iter().filter(|&&d| d == n).count();
         // The 8-CPU node receives twice as many threads as the 4-CPU node.

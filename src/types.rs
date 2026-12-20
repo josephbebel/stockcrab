@@ -883,6 +883,16 @@ impl DirtyThreatList {
     /// Crate-internal contract: callers (the threat generator) stay below
     /// `MAX_DIRTY_THREATS` entries by construction.
     #[inline(always)]
+    #[cfg_attr(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        ),
+        allow(dead_code) // the AVX-512 ICL threat updates write with vector stores
+    )]
     pub(crate) fn push(&mut self, threat: DirtyThreat) {
         // The threat generator has a fixed, proven upper bound below
         // MAX_DIRTY_THREATS. Keep the invariant in debug builds, but match

@@ -23,12 +23,9 @@ use crate::bitboard_fast as bitboard;
 use crate::movegen::{GenType, generate};
 use crate::syzygy::{self, ProbeState};
 use crate::types::*;
+use crate::zobrist;
 use core::cell::Cell;
 use core::fmt;
-
-// ---------------------------------------------------------------------------
-// Zobrist hashing tables (generated at compile time)
-// ---------------------------------------------------------------------------
 
 /// The twelve real pieces, in the order C++ `Pieces` lists them (the order in which the
 /// Zobrist keys are drawn).
@@ -47,99 +44,6 @@ const PIECES: [Piece; 12] = [
     Piece::B_King,
 ];
 
-struct ZobristTables {
-    psq: [[Key; SQUARE_NB]; PIECE_NB],
-    enpassant: [Key; FILE_NB],
-    castling: [Key; CASTLING_RIGHT_NB],
-}
-
-impl ZobristTables {
-    /// Unchecked access to psq.
-    ///
-    /// # Safety
-    ///
-    /// `piece < PIECE_NB` and `sq < SQUARE_NB` (the callers index with a `Piece`, a `Square`
-    /// or the `8 + piece_count` material-key slot, all bounded by construction).
-    #[inline(always)]
-    unsafe fn psq_unchecked(&self, piece: usize, sq: usize) -> Key {
-        debug_assert!(piece < PIECE_NB);
-        debug_assert!(sq < SQUARE_NB);
-        // SAFETY: bounds are the caller's contract (see above).
-        unsafe { *self.psq.get_unchecked(piece).get_unchecked(sq) }
-    }
-
-    /// Unchecked access to enpassant.
-    ///
-    /// # Safety
-    ///
-    /// `file < FILE_NB`.
-    #[inline(always)]
-    unsafe fn enpassant_unchecked(&self, file: usize) -> Key {
-        debug_assert!(file < FILE_NB);
-        // SAFETY: bound is the caller's contract (see above).
-        unsafe { *self.enpassant.get_unchecked(file) }
-    }
-
-    /// Unchecked access to castling.
-    ///
-    /// # Safety
-    ///
-    /// `rights < CASTLING_RIGHT_NB`.
-    #[inline(always)]
-    unsafe fn castling_unchecked(&self, rights: usize) -> Key {
-        debug_assert!(rights < CASTLING_RIGHT_NB);
-        // SAFETY: bound is the caller's contract (see above).
-        unsafe { *self.castling.get_unchecked(rights) }
-    }
-}
-
-/// constexpr-generated Zobrist constants (C++ `Zobrist::generate_keys`): the `PRNG(1070372)`
-/// sequence, shifted left by one to leave the least significant bit to the side to move.
-const fn generate_keys() -> ZobristTables {
-    let mut k = ZobristTables {
-        psq: [[0; SQUARE_NB]; PIECE_NB],
-        enpassant: [0; FILE_NB],
-        castling: [0; CASTLING_RIGHT_NB],
-    };
-    let mut s: u64 = 1_070_372;
-    // `PRNG::rand64`
-    const fn next(s: &mut u64) -> Key {
-        *s ^= *s >> 12;
-        *s ^= *s << 25;
-        *s ^= *s >> 27;
-        s.wrapping_mul(2_685_821_657_736_338_717)
-    }
-    let mut p = 0;
-    while p < PIECES.len() {
-        let mut sq = 0;
-        while sq < SQUARE_NB {
-            k.psq[PIECES[p] as usize][sq] = next(&mut s) << 1;
-            sq += 1;
-        }
-        p += 1;
-    }
-    // Pawns on these squares will promote: keep the impossible placements zero
-    let mut f = 0;
-    while f < FILE_NB {
-        k.psq[Piece::W_Pawn as usize][Square::SQ_A8 as usize + f] = 0;
-        k.psq[Piece::B_Pawn as usize][Square::SQ_A1 as usize + f] = 0;
-        f += 1;
-    }
-    let mut f = 0;
-    while f < FILE_NB {
-        k.enpassant[f] = next(&mut s) << 1;
-        f += 1;
-    }
-    let mut cr = 0;
-    while cr < CASTLING_RIGHT_NB {
-        k.castling[cr] = next(&mut s) << 1;
-        cr += 1;
-    }
-    k
-}
-
-static ZOBRIST: ZobristTables = generate_keys();
-
 /// The least significant bit of keys is used to store the side to move.
 /// The psq, enpassant and castling keys should have that bit set to zero.
 const ZOBRIST_SIDE: Key = 1;
@@ -147,7 +51,7 @@ const ZOBRIST_SIDE: Key = 1;
 // No combination of ep and castling key components may cancel, so that a
 // matching piece placement and Zobrist key guarantee a unique position.
 const _: () = {
-    let z = generate_keys();
+    let z = &zobrist::KEYS;
     let mut a = 0;
     while a < CASTLING_RIGHT_NB {
         let mut b = a;
@@ -177,7 +81,7 @@ const _: () = {
 
 // the least significant bit is reserved for the side to move
 const _: () = {
-    let z = generate_keys();
+    let z = &zobrist::KEYS;
     let mut any = 0;
     let mut pc = 0;
     while pc < PIECE_NB {
@@ -205,8 +109,8 @@ const _: () = {
 };
 
 #[inline(always)]
-fn zobrist() -> &'static ZobristTables {
-    &ZOBRIST
+fn zobrist() -> &'static zobrist::Keys {
+    &zobrist::KEYS
 }
 
 // Pack pieces into nibbles: lower half of the board to even nibbles, upper half to odd nibbles
@@ -324,7 +228,7 @@ const fn generate_repetition_table() -> RepetitionTable {
         count: 0,
         max_distance: 0,
     };
-    let z = generate_keys();
+    let z = &zobrist::KEYS;
     let mut p = 0;
     while p < PIECES.len() {
         let pc = PIECES[p];
@@ -2212,9 +2116,9 @@ impl Position {
                 // `8 + pieceCount[captured] - (type != EN_PASSANT)`: for an
                 // en passant capture the victim has already been removed above,
                 // for any other capture it is still on the board.
-                st.material_key ^= z.psq_unchecked(
+                st.material_key ^= z.material_unchecked(
                     captured as usize,
-                    8 + (self.piece_count_unchecked(captured) as usize)
+                    self.piece_count_unchecked(captured) as usize
                         - (m.move_type() != MoveType::EnPassant) as usize,
                 );
             }
@@ -2296,12 +2200,12 @@ impl Position {
                 // `piece_value_unchecked`; us is Color (0 or 1) for the 2-element arrays.
                 unsafe {
                     k ^= z.psq_unchecked(promotion as usize, to as usize);
-                    st.material_key ^= z.psq_unchecked(
+                    st.material_key ^= z.material_unchecked(
                         promotion as usize,
-                        8 + (self.piece_count_unchecked(promotion) as usize),
-                    ) ^ z.psq_unchecked(
+                        self.piece_count_unchecked(promotion) as usize,
+                    ) ^ z.material_unchecked(
                         pc as usize,
-                        8 + (self.piece_count_unchecked(pc) as usize) - 1,
+                        self.piece_count_unchecked(pc) as usize - 1,
                     );
                     *st.non_pawn_key.get_unchecked_mut(us as usize) ^=
                         z.psq_unchecked(promotion as usize, to as usize);
@@ -3123,6 +3027,13 @@ impl Position {
 
     /// A non-queen slider is never recorded as threatening a queen.
     /// Mirrors C++ `can_slider_threat` (position.cpp).
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2"
+    )))]
     #[inline(always)]
     fn can_slider_threat(pc: Piece, slider: Piece) -> bool {
         type_of(pc) != PieceType::Queen || type_of(slider) == PieceType::Queen
@@ -3131,6 +3042,13 @@ impl Position {
     /// Slider part of `update_piece_threats`; mirrors the C++ `process_sliders`
     /// lambda (position.cpp). Emits the discovered threat that the
     /// slider gains/loses through `s`, and optionally the direct slider->pc threat.
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2"
+    )))]
     #[inline(always)]
     fn process_slider_threats(
         &self,
@@ -3177,18 +3095,61 @@ impl Position {
         }
     }
 
-    /// Update threat tracking for piece placement/removal.
-    /// put_piece: true for placement, false for removal
-    /// `no_rays_containing` skips the discovered threats along rays that contain it.
-    /// Mirrors C++ `Position::update_piece_threats` (position.cpp).
-    pub(crate) fn update_piece_threats<const COMPUTE_RAY: bool>(
+    /// Update threat tracking for piece placement/removal, in ray space around `s`.
+    /// `PUT_PIECE`: true for placement, false for removal.
+    /// `no_rays_containing` skips the discovered threats along the ray through it (the other
+    /// square of a move).
+    /// Mirrors C++ `Position::update_piece_threats` (position.cpp, `USE_AVX512ICL`).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2"
+    ))]
+    pub(crate) fn update_piece_threats<const PUT_PIECE: bool, const COMPUTE_RAY: bool>(
         &self,
         pc: Piece,
         s: Square,
         dts: &mut DirtyThreats,
-        put_piece: bool,
-        no_rays_containing: Bitboard,
+        no_rays_containing: Option<Square>,
     ) {
+        // SAFETY: the cfg guarantees AVX-512 F/BW/VBMI/VBMI2 at compile time.
+        unsafe {
+            rayspace::update_piece_threats::<PUT_PIECE, COMPUTE_RAY>(
+                &self.board,
+                pc,
+                s,
+                dts,
+                no_rays_containing,
+            );
+        }
+    }
+
+    /// Update threat tracking for piece placement/removal.
+    /// `PUT_PIECE`: true for placement, false for removal.
+    /// `no_rays_containing` skips the discovered threats along rays that contain both `s` and
+    /// it (the other square of a move).
+    /// Mirrors C++ `Position::update_piece_threats` (position.cpp).
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2"
+    )))]
+    pub(crate) fn update_piece_threats<const PUT_PIECE: bool, const COMPUTE_RAY: bool>(
+        &self,
+        pc: Piece,
+        s: Square,
+        dts: &mut DirtyThreats,
+        no_rays_containing: Option<Square>,
+    ) {
+        let put_piece = PUT_PIECE;
+        let no_rays_containing = match no_rays_containing {
+            None => !0u64,
+            Some(other) => (1u64 << (s as u8)) | (1u64 << (other as u8)),
+        };
         let occupied = self.pieces();
         let (b_attacks, r_attacks) = bitboard::both_attacks_bb(s, occupied);
 
@@ -3234,7 +3195,6 @@ impl Position {
             occupied_no_k
         };
         // Threatened squares, using the pre-computed slider attacks.
-        #[allow(unused_mut)] // only the scalar (non-AVX-512) path pops bits
         let mut threatened = (if pt == PieceType::Bishop {
             b_attacks
         } else if pt == PieceType::Rook {
@@ -3259,56 +3219,6 @@ impl Position {
                     & self.pieces_color_types(Color::White, &[PieceType::Pawn]));
         }
 
-        // AVX512ICL path (C++ `USE_AVX512ICL`): write all direct threats with vector
-        // stores; only the discovered threats are left to `process_sliders(false)`.
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2"
-        ))]
-        {
-            self.write_multiple_dirties::<{ DirtyThreat::THREATENED_SQ_OFFSET }, { DirtyThreat::THREATENED_PC_OFFSET }>(
-                threatened,
-                DirtyThreat::new(pc, Piece::NoPiece, s, Square::SQ_A1, put_piece).raw(),
-                dts,
-            );
-            // A non-queen slider never threatens a queen, so filter those out up front.
-            let direct_sliders = if pt == PieceType::Queen {
-                sliders & self.pieces_pt::<{ PieceType::Queen as u8 }>()
-            } else {
-                sliders
-            };
-            self.write_multiple_dirties::<{ DirtyThreat::PC_SQ_OFFSET }, { DirtyThreat::PC_OFFSET }>(
-                direct_sliders | incoming_threats,
-                DirtyThreat::new(Piece::NoPiece, pc, Square::SQ_A1, s, put_piece).raw(),
-                dts,
-            );
-
-            // For ICL, direct threats were written above
-            if COMPUTE_RAY {
-                self.process_slider_threats(
-                    sliders,
-                    pc,
-                    s,
-                    dts,
-                    put_piece,
-                    false,
-                    no_rays_containing,
-                    r_attacks,
-                    b_attacks,
-                    occupied_no_k,
-                );
-            }
-        }
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2"
-        )))]
         {
             // Add outgoing threats (pieces this piece attacks)
             while threatened != 0 {
@@ -3356,75 +3266,14 @@ impl Position {
         }
     }
 
-    /// Writes one `DirtyThreat` per square in `mask` (at most 16) with vector stores: `template`
-    /// holds the fixed fields, and each square index / piece on that square is shifted into
-    /// place by `SQ_SHIFT` / `PC_SHIFT`. Mirrors C++ `write_multiple_dirties`
-    /// (position.cpp, `USE_AVX512ICL`).
-    #[cfg(all(
+    /// Helper to add a dirty threat entry
+    #[cfg(not(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vbmi",
         target_feature = "avx512vbmi2"
-    ))]
-    #[inline(always)]
-    fn write_multiple_dirties<const SQ_SHIFT: u32, const PC_SHIFT: u32>(
-        &self,
-        mask: Bitboard,
-        template: u32,
-        dts: &mut DirtyThreats,
-    ) {
-        use core::arch::x86_64::*;
-        // Byte vector holding square indices 0..63 (C++ bitboard.h `AllSquares`).
-        static ALL_SQUARES: [u8; 64] = {
-            let mut a = [0u8; 64];
-            let mut i = 0;
-            while i < 64 {
-                a[i] = i as u8;
-                i += 1;
-            }
-            a
-        };
-        const { assert!(size_of::<DirtyThreat>() == 4) };
-        let count = bitboard::popcount(mask) as usize;
-        debug_assert!(count <= 16);
-        // The 16-entry store below needs len + 16 <= MAX_DIRTY_THREATS; the C++ bound is
-        // 80 changed features per move, leaving exactly that slack.
-        debug_assert!(dts.list.len + 16 <= MAX_DIRTY_THREATS);
-
-        // SAFETY: the cfg guarantees AVX-512 F/BW/VBMI/VBMI2 at compile time. `ALL_SQUARES` and `board` is a
-        // [Piece; 64] (repr(u8)), exactly one 64-byte vector. At most 16 entries are ever pending
-        // (a piece has at most 8 outgoing + 16 incoming threats, and the move generator's
-        // bound of 80 total entries leaves len + 16 <= MAX_DIRTY_THREATS), so the 64-byte unaligned
-        // store at `write` stays inside the list's backing array; entries beyond `count` are
-        // garbage that later pushes overwrite and `len` excludes.
-        unsafe {
-            let board = _mm512_loadu_si512(self.board.as_ptr() as *const __m512i);
-            let template_v = _mm512_set1_epi32(template as i32);
-            let write = dts.list.make_space(count);
-
-            // Extract the list of squares and upconvert to 32 bits. There are never more than
-            // 16 incoming threats so this is sufficient.
-            let mut threat_squares = _mm512_maskz_compress_epi8(
-                mask,
-                _mm512_loadu_si512(ALL_SQUARES.as_ptr() as *const __m512i),
-            );
-            threat_squares = _mm512_cvtepi8_epi32(_mm512_castsi512_si128(threat_squares));
-
-            let mut threat_pieces =
-                _mm512_maskz_permutexvar_epi8(0x1111_1111_1111_1111u64, threat_squares, board);
-
-            // Shift the piece and square into place
-            threat_squares = _mm512_slli_epi32::<SQ_SHIFT>(threat_squares);
-            threat_pieces = _mm512_slli_epi32::<PC_SHIFT>(threat_pieces);
-
-            let dirties =
-                _mm512_ternarylogic_epi32::<254>(template_v, threat_squares, threat_pieces);
-            _mm512_storeu_si512(write as *mut _, dirties);
-        }
-    }
-
-    /// Helper to add a dirty threat entry
+    )))]
     #[inline(always)]
     fn add_dirty_threat(
         dts: &mut DirtyThreats,
@@ -3599,26 +3448,53 @@ impl Position {
     #[inline(always)]
     pub(crate) fn put_piece_dts(&mut self, pc: Piece, s: Square, dts: &mut DirtyThreats) {
         self.put_piece(pc, s);
-        self.update_piece_threats::<true>(pc, s, dts, true, !0u64);
+        self.update_piece_threats::<true, true>(pc, s, dts, None);
     }
 
     /// `remove_piece(s, dts)` — C++ position.h.
     #[inline(always)]
     pub(crate) fn remove_piece_dts(&mut self, s: Square, dts: &mut DirtyThreats) {
         let pc = self.piece_on(s);
-        self.update_piece_threats::<true>(pc, s, dts, false, !0u64);
+        self.update_piece_threats::<false, true>(pc, s, dts, None);
         self.remove_piece(s);
     }
 
     /// `move_piece(from, to, dts)` — C++ position.h.
     #[inline(always)]
     pub(crate) fn move_piece_dts(&mut self, from: Square, to: Square, dts: &mut DirtyThreats) {
-        let pc = self.piece_on(from);
-        let from_to = (1u64 << (from as u8)) | (1u64 << (to as u8));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        ))]
+        {
+            let pc = self.piece_on(from);
+            let from_to = (1u64 << (from as u8)) | (1u64 << (to as u8));
 
-        self.update_piece_threats::<true>(pc, from, dts, false, from_to);
-        self.move_piece(from, to);
-        self.update_piece_threats::<true>(pc, to, dts, true, from_to);
+            self.by_type_bb[ALL_PIECES as usize] ^= from_to;
+            self.by_type_bb[type_of(pc) as usize] ^= from_to;
+            self.by_color_bb[color_of(pc) as usize] ^= from_to;
+
+            // SAFETY: the cfg guarantees AVX-512 F/BW/VBMI/VBMI2 at compile time.
+            unsafe { rayspace::update_piece_threats_on_move(&mut self.board, pc, from, to, dts) };
+        }
+
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        )))]
+        {
+            let pc = self.piece_on(from);
+
+            self.update_piece_threats::<false, true>(pc, from, dts, Some(to));
+            self.move_piece(from, to);
+            self.update_piece_threats::<true, true>(pc, to, dts, Some(from));
+        }
     }
 
     /// `swap_piece(s, pc, dts)` — C++ position.h. Used when a capture
@@ -3626,12 +3502,47 @@ impl Position {
     /// ray/discovered threats do not change, hence ComputeRay == false.
     #[inline(always)]
     pub(crate) fn swap_piece_dts(&mut self, s: Square, pc: Piece, dts: &mut DirtyThreats) {
-        let old = self.piece_on(s);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        ))]
+        {
+            let old = self.piece_on(s);
+            let s_bb = 1u64 << (s as u8);
 
-        self.remove_piece(s);
-        self.update_piece_threats::<false>(old, s, dts, false, !0u64);
-        self.put_piece(pc, s);
-        self.update_piece_threats::<false>(pc, s, dts, true, !0u64);
+            self.by_type_bb[type_of(old) as usize] ^= s_bb;
+            self.by_color_bb[color_of(old) as usize] ^= s_bb;
+            self.by_type_bb[type_of(pc) as usize] ^= s_bb;
+            self.by_color_bb[color_of(pc) as usize] ^= s_bb;
+
+            // The per-color totals live at piece index 0 (white) and 8 (black).
+            self.piece_count[old as usize] -= 1;
+            self.piece_count[(color_of(old) as usize) << 3] -= 1;
+            self.piece_count[pc as usize] += 1;
+            self.piece_count[(color_of(pc) as usize) << 3] += 1;
+
+            // SAFETY: the cfg guarantees AVX-512 F/BW/VBMI/VBMI2 at compile time.
+            unsafe { rayspace::update_piece_threats_on_mutate(&mut self.board, old, pc, s, dts) };
+        }
+
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        )))]
+        {
+            let old = self.piece_on(s);
+
+            self.remove_piece(s);
+            self.update_piece_threats::<false, false>(old, s, dts, None);
+            self.put_piece(pc, s);
+            self.update_piece_threats::<true, false>(pc, s, dts, None);
+        }
     }
 
     // -------------------------------------------------------------------
@@ -3807,12 +3718,308 @@ impl Position {
             self.st_mut().key ^= zobrist().castling[self.st().castling_rights.bits() as usize];
             for pc in PIECES {
                 for cnt in 0..(self.piece_count[pc as usize]) {
-                    self.st_mut().material_key ^= zobrist().psq[pc as usize][(8 + cnt) as usize];
+                    self.st_mut().material_key ^= zobrist::material(pc, cnt as usize);
                 }
             }
         }
 
         self.st_mut().piece_placement = pack_pieces(&self.board);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AVX-512 ICL threat updates in ray space (C++ position.cpp, `USE_AVX512ICL`)
+// ---------------------------------------------------------------------------
+//
+// Every function here uses AVX-512 F/BW/VBMI/VBMI2 intrinsics; the module-level cfg guarantees
+// them at compile time. The vector stores into the dirty-threat list rely on its slack: a move
+// changes at most 80 features, so `len + 16 <= MAX_DIRTY_THREATS` before any store, and entries
+// past `len` are garbage that later pushes overwrite.
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+))]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod rayspace {
+    use super::*;
+    use crate::geometry::*;
+    use core::arch::x86_64::*;
+
+    /// The 64 piece bytes of `board` as one vector.
+    #[inline(always)]
+    pub(super) unsafe fn board_vector(board: &[Piece; SQUARE_NB]) -> __m512i {
+        const { assert!(size_of::<[Piece; SQUARE_NB]>() == 64) };
+        _mm512_loadu_si512(board.as_ptr().cast())
+    }
+
+    /// Write one threat per ray-space byte in `br` (at most 16), between `pc` on `s` and the
+    /// piece on that byte: from the piece when `INCOMING`, else from `pc`.
+    #[inline(always)]
+    unsafe fn write_multiple_dirties<const PUT_PIECE: bool, const INCOMING: bool>(
+        squares: __m512i,
+        pieces: __m512i,
+        br: u64,
+        pc: Piece,
+        s: Square,
+        dts: &mut DirtyThreats,
+    ) {
+        const { assert!(size_of::<DirtyThreat>() == 4) };
+
+        let dt_count = br.count_ones() as usize;
+        debug_assert!(dt_count <= 16);
+        debug_assert!(dts.list.len + 16 <= MAX_DIRTY_THREATS);
+
+        let dt_template = if INCOMING {
+            DirtyThreat::new(Piece::NoPiece, pc, Square::SQ_A1, s, PUT_PIECE)
+        } else {
+            DirtyThreat::new(pc, Piece::NoPiece, s, Square::SQ_A1, PUT_PIECE)
+        };
+
+        let template_v = _mm512_set1_epi32(dt_template.raw() as i32);
+        let write = dts.list.make_space(dt_count);
+
+        // Extract the list of squares and upconvert to 32 bits. There are never more than 16
+        // incoming threats so this is sufficient.
+        let mut threat_squares = _mm512_maskz_compress_epi8(br, squares);
+        threat_squares = _mm512_cvtepi8_epi32(_mm512_castsi512_si128(threat_squares));
+
+        let mut threat_pieces = _mm512_maskz_compress_epi8(br, pieces);
+        threat_pieces = _mm512_cvtepi8_epi32(_mm512_castsi512_si128(threat_pieces));
+
+        // Shift the piece and square into place
+        threat_squares = if INCOMING {
+            _mm512_slli_epi32::<{ DirtyThreat::PC_SQ_OFFSET }>(threat_squares)
+        } else {
+            _mm512_slli_epi32::<{ DirtyThreat::THREATENED_SQ_OFFSET }>(threat_squares)
+        };
+        threat_pieces = if INCOMING {
+            _mm512_slli_epi32::<{ DirtyThreat::PC_OFFSET }>(threat_pieces)
+        } else {
+            _mm512_slli_epi32::<{ DirtyThreat::THREATENED_PC_OFFSET }>(threat_pieces)
+        };
+
+        let dirties = _mm512_ternarylogic_epi32::<254 /* A | B | C */>(
+            template_v,
+            threat_squares,
+            threat_pieces,
+        );
+        _mm512_storeu_si512(write.cast(), dirties);
+    }
+
+    /// Write the discovered threats: slider `i` in `sliders` and victim `i` in `victims` (on
+    /// the opposite ray) face each other through the focus square. A placement blocks them, a
+    /// removal opens them.
+    #[inline(always)]
+    unsafe fn write_slider_dirties<const PUT_PIECE: bool>(
+        squares: __m512i,
+        pieces: __m512i,
+        sliders: u64,
+        victims: u64,
+        dts: &mut DirtyThreats,
+    ) {
+        const { assert!(size_of::<DirtyThreat>() == 4) };
+
+        let dt_count = victims.count_ones() as usize;
+        debug_assert!(victims.count_ones() == sliders.count_ones() && dt_count <= 8);
+        debug_assert!(dts.list.len + 16 <= MAX_DIRTY_THREATS);
+
+        let compress = |m: u64, v: __m512i| {
+            _mm256_cvtepu8_epi32(_mm512_castsi512_si128(_mm512_maskz_compress_epi8(m, v)))
+        };
+        let flip = |v: __m512i| _mm512_shuffle_i64x2::<0b01_00_11_10>(v, v);
+
+        let write = dts.list.make_space(dt_count);
+
+        let mut p1 = compress(sliders, pieces);
+        let mut sq1 = compress(sliders, squares);
+        let mut p2 = compress(victims, flip(pieces));
+        let mut sq2 = compress(victims, flip(squares));
+
+        p1 = _mm256_slli_epi32::<{ DirtyThreat::PC_OFFSET as i32 }>(p1);
+        sq1 = _mm256_slli_epi32::<{ DirtyThreat::PC_SQ_OFFSET as i32 }>(sq1);
+        p2 = _mm256_slli_epi32::<{ DirtyThreat::THREATENED_PC_OFFSET as i32 }>(p2);
+        sq2 = _mm256_slli_epi32::<{ DirtyThreat::THREATENED_SQ_OFFSET as i32 }>(sq2);
+
+        let mut dirties = _mm256_or_si256(_mm256_or_si256(p1, sq1), _mm256_or_si256(p2, sq2));
+        if !PUT_PIECE {
+            dirties = _mm256_or_si256(dirties, _mm256_set1_epi32(0x8000_0000u32 as i32));
+        }
+        _mm256_storeu_si256(write.cast(), dirties);
+    }
+
+    /// The ray-space part of C++ `Position::update_piece_threats`.
+    #[inline(always)]
+    pub(super) unsafe fn update_piece_threats<const PUT_PIECE: bool, const COMPUTE_RAY: bool>(
+        board: &[Piece; SQUARE_NB],
+        pc: Piece,
+        s: Square,
+        dts: &mut DirtyThreats,
+        no_rays_containing: Option<Square>,
+    ) {
+        let squares = rayspace_permutation_for(s);
+        let pieces = permute_board(squares, board_vector(board));
+        let pbit = convert_pieces_to_pbit(squares, pieces);
+        let closest = find_closest(pbit);
+
+        if type_of(pc) != PieceType::King {
+            let outgoing = outgoing_threats(pc, pbit, closest);
+            let incoming = incoming_threats(pc, pbit, closest);
+
+            write_multiple_dirties::<PUT_PIECE, false>(squares, pieces, outgoing, pc, s, dts);
+            write_multiple_dirties::<PUT_PIECE, true>(squares, pieces, incoming, pc, s, dts);
+        }
+
+        if COMPUTE_RAY {
+            let closest2 = match no_rays_containing {
+                None => closest,
+                Some(other) => closest & exclusion_mask(squares, other),
+            };
+
+            let victims = ray_flip(closest2 & non_king(pbit) & 0xFEFE_FEFE_FEFE_FEFE);
+            let sliders = find_sliders(pbit, closest2);
+            let discoveries = ray_fill(victims) & ray_fill(sliders);
+
+            write_slider_dirties::<PUT_PIECE>(
+                squares,
+                pieces,
+                sliders & discoveries,
+                victims & discoveries,
+                dts,
+            );
+        }
+    }
+
+    /// C++ `update_piece_threats_on_move`: move `pc` from `from` to `to` on `board` and record
+    /// the threat changes around both squares.
+    #[inline(always)]
+    pub(super) unsafe fn update_piece_threats_on_move(
+        board: &mut [Piece; SQUARE_NB],
+        pc: Piece,
+        from: Square,
+        to: Square,
+        dts: &mut DirtyThreats,
+    ) {
+        let mut mb = board_vector(board);
+        let src_board = mb;
+
+        mb = _mm512_mask_blend_epi8(
+            1u64 << (from as u8),
+            mb,
+            _mm512_set1_epi8(Piece::NoPiece as i8),
+        );
+        mb = _mm512_mask_blend_epi8(1u64 << (to as u8), mb, _mm512_set1_epi8(pc as i8));
+        // Every byte is a valid `Piece`: the old board's, NoPiece or `pc`.
+        _mm512_storeu_si512(board.as_mut_ptr().cast(), mb);
+        let dst_board = mb;
+
+        let src_squares = rayspace_permutation_for(from);
+        let dst_squares = rayspace_permutation_for(to);
+        let src_pieces = permute_board(src_squares, src_board);
+        let dst_pieces = permute_board(dst_squares, dst_board);
+        let src_pbit = convert_pieces_to_pbit(src_squares, src_pieces);
+        let dst_pbit = convert_pieces_to_pbit(dst_squares, dst_pieces);
+        let src_closest = find_closest(src_pbit);
+        let dst_closest = find_closest(dst_pbit);
+        let src_closest2 = src_closest & exclusion_mask(src_squares, to);
+        let dst_closest2 = dst_closest & exclusion_mask(dst_squares, from);
+        let src_victims = ray_flip(src_closest2 & non_king(src_pbit) & 0xFEFE_FEFE_FEFE_FEFE);
+        let dst_victims = ray_flip(dst_closest2 & non_king(dst_pbit) & 0xFEFE_FEFE_FEFE_FEFE);
+        let src_sliders = find_sliders(src_pbit, src_closest2);
+        let dst_sliders = find_sliders(dst_pbit, dst_closest2);
+        let src_discoveries = ray_fill(src_victims) & ray_fill(src_sliders);
+        let dst_discoveries = ray_fill(dst_victims) & ray_fill(dst_sliders);
+
+        if type_of(pc) != PieceType::King {
+            let src_outgoing = outgoing_threats(pc, src_pbit, src_closest);
+            let dst_outgoing = outgoing_threats(pc, dst_pbit, dst_closest);
+            let src_incoming = incoming_threats(pc, src_pbit, src_closest);
+            let dst_incoming = incoming_threats(pc, dst_pbit, dst_closest);
+
+            write_multiple_dirties::<false, false>(
+                src_squares,
+                src_pieces,
+                src_outgoing,
+                pc,
+                from,
+                dts,
+            );
+            write_multiple_dirties::<false, true>(
+                src_squares,
+                src_pieces,
+                src_incoming,
+                pc,
+                from,
+                dts,
+            );
+            write_multiple_dirties::<true, false>(
+                dst_squares,
+                dst_pieces,
+                dst_outgoing,
+                pc,
+                to,
+                dts,
+            );
+            write_multiple_dirties::<true, true>(
+                dst_squares,
+                dst_pieces,
+                dst_incoming,
+                pc,
+                to,
+                dts,
+            );
+        }
+
+        write_slider_dirties::<false>(
+            src_squares,
+            src_pieces,
+            src_sliders & src_discoveries,
+            src_victims & src_discoveries,
+            dts,
+        );
+        write_slider_dirties::<true>(
+            dst_squares,
+            dst_pieces,
+            dst_sliders & dst_discoveries,
+            dst_victims & dst_discoveries,
+            dts,
+        );
+    }
+
+    /// C++ `update_piece_threats_on_mutate`: replace `old_pc` on `s` by `pc` on `board` and
+    /// record the direct threat changes (the rays through `s` stay blocked).
+    #[inline(always)]
+    pub(super) unsafe fn update_piece_threats_on_mutate(
+        board: &mut [Piece; SQUARE_NB],
+        old_pc: Piece,
+        pc: Piece,
+        s: Square,
+        dts: &mut DirtyThreats,
+    ) {
+        let mut mb = board_vector(board);
+        let src_board = mb;
+
+        mb = _mm512_mask_blend_epi8(1u64 << (s as u8), mb, _mm512_set1_epi8(pc as i8));
+        // Every byte is a valid `Piece`: the old board's or `pc`.
+        _mm512_storeu_si512(board.as_mut_ptr().cast(), mb);
+
+        let squares = rayspace_permutation_for(s);
+        let pieces = permute_board(squares, src_board);
+        let pbit = convert_pieces_to_pbit(squares, pieces);
+        let closest = find_closest(pbit);
+
+        let old_outgoing = outgoing_threats(old_pc, pbit, closest);
+        let old_incoming = incoming_threats(old_pc, pbit, closest);
+        let new_outgoing = outgoing_threats(pc, pbit, closest);
+        let new_incoming = incoming_threats(pc, pbit, closest);
+
+        write_multiple_dirties::<false, false>(squares, pieces, old_outgoing, old_pc, s, dts);
+        write_multiple_dirties::<false, true>(squares, pieces, old_incoming, old_pc, s, dts);
+        write_multiple_dirties::<true, false>(squares, pieces, new_outgoing, pc, s, dts);
+        write_multiple_dirties::<true, true>(squares, pieces, new_incoming, pc, s, dts);
     }
 }
 

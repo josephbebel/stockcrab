@@ -974,9 +974,7 @@ impl Engine {
 
     /// Save the network. C++ takes `std::optional<std::filesystem::path>`.
     pub fn save_network(&self, file: &Option<PathBuf>) {
-        let filename = file.as_ref().map(|p| p.to_string_lossy().into_owned());
-        // `save` reports every failure on stdout and returns Ok(false), as C++ does.
-        let _ = self.network.lock().unwrap().save(filename);
+        Network::export_embedded(file.as_deref());
     }
 
     /// Trace evaluation

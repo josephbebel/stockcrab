@@ -204,66 +204,20 @@ fn option_names_fold_ascii_case_only() {
     assert_eq!(lines, ["No such option: S\u{212A}ill Level"]);
 }
 
-/// C++ `Network::save` opens the stream unchecked, so an unwritable path surfaces only as the
-/// boolean result and the line `Failed to export a net` on stdout; nothing goes to stderr.
+/// C++ `Network::export_embedded` only writes out the embedded network. Stockcrab embeds none, so
+/// as in a C++ build with `-DNNUE_EMBEDDING_OFF`, `export_net` writes nothing, with or without a
+/// filename, and only says so on stdout.
 #[test]
-fn export_net_to_an_unwritable_path_prints_failed_to_export_a_net() {
+fn export_net_without_an_embedded_network_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("no-such-dir").join("x.nnue");
-    let (stdout, code) = run(format!("export_net {}\nquit\n", target.display()).as_bytes());
-    assert!(
-        stdout.lines().any(|l| l == "Failed to export a net"),
-        "stdout: {stdout:?}"
-    );
+    let target = dir.path().join("x.nnue");
+    let (stdout, code) =
+        run(format!("export_net {}\nexport_net\nquit\n", target.display()).as_bytes());
+    let lines: Vec<&str> = stdout.lines().skip(1).collect();
+    let expected = "No embedded network to export";
+    assert_eq!(lines, [expected, expected], "stdout: {stdout:?}");
     assert!(!target.exists());
     assert_eq!(code, Some(0));
-}
-
-/// C++ `Network::save` first checks that a network file is loaded
-/// (`!evalFile.current.has_value()`), with or without a filename. Stockcrab embeds no network,
-/// so the state is reached by running a copy of the binary from a directory without one. The
-/// expected line is what a C++ build with `-DNNUE_EMBEDDING_OFF` prints there.
-#[test]
-fn export_net_without_a_loaded_network_prints_the_upstream_message() {
-    let tmp = tempfile::tempdir().expect("create temp dir");
-    let dir = tmp.path();
-    let exe = dir.join("stockcrab-copy");
-    std::fs::copy(env!("CARGO_BIN_EXE_stockcrab"), &exe).expect("copy engine");
-    // A child forked by another test thread while `copy` still had the file open for writing
-    // holds that descriptor until it execs, and until then exec fails with ETXTBSY. Retry.
-    let mut attempts = 0;
-    let mut child = loop {
-        match Command::new(&exe)
-            .current_dir(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 => {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            spawned => break spawned.expect("failed to spawn engine"),
-        }
-    };
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"export_net out.nnue\nexport_net\nquit\n")
-        .expect("write");
-    let out = child.wait_with_output().expect("wait");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let created = dir.join("out.nnue").exists();
-    let entries = std::fs::read_dir(dir).map_or(0, Iterator::count);
-    let failures: Vec<&str> = stdout.lines().skip(1).collect();
-    let expected = "Failed to export a net. No network file is currently loaded. \
-                    Please load a network file first.";
-    assert_eq!(failures, [expected, expected], "stdout: {stdout:?}");
-    assert!(!created);
-    assert_eq!(entries, 1, "only the engine copy may be in the directory");
-    assert_eq!(out.status.code(), Some(0));
 }
 
 /// C++ prints `sync_cout << "\nNodes searched: " << nodes << "\n" << sync_endl`, i.e. the count

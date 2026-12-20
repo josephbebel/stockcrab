@@ -35,7 +35,7 @@
 
 use crate::nnue::nnue_common::{AlignedVec, IndexType, MAX_SIMD_WIDTH};
 use core::mem::MaybeUninit;
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// Non-zero four-byte input chunks collected while the feature transformer
 /// produces its AVX-512 output.  Stockfish passes this alongside the
@@ -541,34 +541,17 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
     /// Read parameters from stream
     pub fn read_parameters<R: Read>(&mut self, reader: &mut R) -> std::io::Result<()> {
         // Read biases (BiasType = i32, 4 bytes each - matches C++ OutputType)
-        for bias in self.biases.iter_mut() {
-            let mut buf = [0u8; 4];
-            reader.read_exact(&mut buf)?;
-            *bias = i32::from_le_bytes(buf);
+        let mut bias_bytes = vec![0u8; 4 * OUT_DIMS];
+        reader.read_exact(&mut bias_bytes)?;
+        for (bias, bytes) in self.biases.iter_mut().zip(bias_bytes.as_chunks::<4>().0) {
+            *bias = i32::from_le_bytes(*bytes);
         }
 
-        // Read weights (WeightType = i8, 1 byte each - matches C++ implementation)
-        for i in 0..(OUT_DIMS * Self::PADDED_INPUT_DIMENSIONS) {
-            let mut buf = [0u8; 1];
-            reader.read_exact(&mut buf)?;
-            let weight_val = i8::from_le_bytes(buf);
-            self.weights[Self::get_weight_index(i)] = weight_val;
-        }
-
-        Ok(())
-    }
-
-    /// Write parameters to stream
-    pub fn write_parameters<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        // Write biases
-        for &bias in &self.biases {
-            writer.write_all(&bias.to_le_bytes())?;
-        }
-
-        // Write weights with scrambling
-        for i in 0..(OUT_DIMS * Self::PADDED_INPUT_DIMENSIONS) {
-            let weight = self.weights[Self::get_weight_index(i)];
-            writer.write_all(&weight.to_le_bytes())?;
+        // Read in bulk, as reading one weight at a time is slow
+        let mut buffer = vec![0u8; OUT_DIMS * Self::PADDED_INPUT_DIMENSIONS];
+        reader.read_exact(&mut buffer)?;
+        for (i, &weight) in buffer.iter().enumerate() {
+            self.weights[Self::get_weight_index(i)] = weight as i8;
         }
 
         Ok(())
@@ -774,6 +757,9 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
     ///   NumAccums       = OutputDimensions / OutputSimdWidth
     ///   NumRegs         = 3 * NumAccums  (three independent dependency chains that are
     ///                                     folded together with vaddq_s32 before the store)
+    ///
+    /// Most NEON impls have late forwarding of the vdotq accumulation, making the split
+    /// unnecessary, but Apple silicon does not.
     ///
     /// NOTE: the accumulator count must be derived from `OUT_DIMS`; a fixed count would leave
     /// outputs beyond it unwritten.
@@ -1228,6 +1214,8 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
         const MAX_ACCUMS: usize = 16;
         #[cfg(target_feature = "avx512vnni")]
         const NUM_REGS: usize = 3 * MAX_ACCUMS;
+        // We don't split without VNNI because the dependency chain is the 1-cycle
+        // (v)paddd, and the latency of the other instrs is immaterial.
         #[cfg(not(target_feature = "avx512vnni"))]
         const NUM_REGS: usize = MAX_ACCUMS;
         let num_chunks = Self::NUM_CHUNKS;
@@ -1346,6 +1334,8 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransformSparseInput<IN_
 
         #[cfg(target_feature = "avxvnni")]
         const NUM_REGS: usize = 2 * MAX_ACCUMS;
+        // We don't split on AVX2 because the dependency chain is the 1-cycle
+        // (v)paddd, and the latency of the other instrs is immaterial.
         #[cfg(not(target_feature = "avxvnni"))]
         const NUM_REGS: usize = MAX_ACCUMS;
         let mut acc = [_mm256_setzero_si256(); NUM_REGS];

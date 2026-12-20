@@ -77,6 +77,19 @@ impl TTData {
             is_pv,
         }
     }
+
+    /// The data returned for a TT miss.
+    #[inline(always)]
+    fn none() -> Self {
+        Self::new(
+            Move::none(),
+            VALUE_NONE,
+            VALUE_NONE,
+            DEPTH_NONE,
+            Bound::NONE,
+            false,
+        )
+    }
 }
 
 // This is used to make racy writes to the global TT (relaxed atomic stores of
@@ -661,9 +674,13 @@ impl TranspositionTable {
             // `i` is (20 >> 4) - 1 = 0, (41 >> 4) - 1 = 1 or (62 >> 4) - 1 = 2.
             let entry = unsafe { entries.get_unchecked(i) };
             // This gap is the main place for read races.
-            // After `read()` completes that copy is final, but may be self-inconsistent.
+            // After `read()` completes, that copy is final, but may be self-inconsistent.
             let (data, occupied) = entry.read_occupied();
-            return (occupied, data, TTWriter::new(cluster, i));
+            if occupied {
+                return (true, data, TTWriter::new(cluster, i));
+            }
+
+            return (false, TTData::none(), TTWriter::new(cluster, i));
         }
 
         // Find an entry to replace (least valuable)
@@ -681,16 +698,7 @@ impl TranspositionTable {
             }
         }
 
-        let writer = TTWriter::new(cluster, replace_idx);
-        let default_data = TTData::new(
-            Move::none(),
-            VALUE_NONE,
-            VALUE_NONE,
-            DEPTH_NONE,
-            Bound::NONE,
-            false,
-        );
-        (false, default_data, writer)
+        (false, TTData::none(), TTWriter::new(cluster, replace_idx))
     }
 
     /// The hash function; its only external use is memory prefetching

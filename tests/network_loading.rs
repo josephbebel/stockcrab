@@ -19,7 +19,7 @@
 use std::io::Write;
 use stockcrab::nnue::network::Network;
 use stockcrab::nnue::nnue_accumulator::{AccumulatorCaches, AccumulatorStack};
-use stockcrab::nnue::nnue_architecture::LAYER_STACKS;
+use stockcrab::nnue::nnue_architecture::{L1, L2, L3, LAYER_STACKS, ceil_to_multiple};
 use stockcrab::position::Position;
 
 fn evaluations(network: &Network) -> [i32; LAYER_STACKS] {
@@ -33,15 +33,14 @@ fn evaluations(network: &Network) -> [i32; LAYER_STACKS] {
         .positional
 }
 
-fn layers(network: &Network) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for i in 0..network.layer_stack_count() {
-        network.network_arch().unwrap()[i]
-            .write_parameters(&mut bytes)
-            .unwrap();
+/// Bytes of one stored layer stack in the file: its hash, then for each affine layer the i32
+/// biases and the i8 weights over the input padded to 32.
+const STACK_SIZE: usize = {
+    const fn affine(inputs: usize, outputs: usize) -> usize {
+        outputs * 4 + outputs * ceil_to_multiple(inputs, 32)
     }
-    bytes
-}
+    4 + affine(L1, L2) + affine(L2 * 2, L3) + affine(L2 * 2 + L3 * 2, 1)
+};
 
 #[test]
 fn rejected_replacements_leave_all_active_weights_and_identity_unchanged() {
@@ -53,13 +52,13 @@ fn rejected_replacements_leave_all_active_weights_and_identity_unchanged() {
     network
         .load("", original.to_string_lossy().into_owned())
         .unwrap();
+    // Every layer stack is evaluated, so these cover all the active layer weights.
     let expected_eval = evaluations(&network);
-    let expected_layers = layers(&network);
     let expected_transformer = network.feature_transformer().unwrap() as *const _;
     let bytes = std::fs::read(&original).unwrap();
     let stacks = network.layer_stack_count();
     assert!(stacks > 1 && stacks <= LAYER_STACKS);
-    let stack_size = expected_layers.len() / stacks + 4;
+    let stack_size = STACK_SIZE;
     let layers_start = bytes.len() - stack_size * stacks;
     // The layer-stack table follows the header (version, hash, description length and text):
     // its tag, the raw and stored stack counts, then one u16 fallback per raw configuration.
@@ -113,7 +112,6 @@ fn rejected_replacements_leave_all_active_weights_and_identity_unchanged() {
             expected_transformer,
             "{label}"
         );
-        assert_eq!(layers(&network), expected_layers, "{label}");
         assert_eq!(evaluations(&network), expected_eval, "{label}");
         // Verify identity without Network::verify, whose fatal path exits the
         // process; a repeated load must succeed and preserve the active weights.
@@ -128,6 +126,5 @@ fn rejected_replacements_leave_all_active_weights_and_identity_unchanged() {
     network
         .load("", bad_path.to_string_lossy().into_owned())
         .unwrap();
-    assert_eq!(layers(&network), expected_layers);
     assert_eq!(evaluations(&network), expected_eval);
 }

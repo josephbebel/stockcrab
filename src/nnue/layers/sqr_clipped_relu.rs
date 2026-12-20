@@ -51,7 +51,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::nnue::nnue_common::{IndexType, WEIGHT_SCALE_BITS};
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// Squared Clipped ReLU activation
 /// Input type: i32, Output type: u8
@@ -96,11 +96,6 @@ impl<const IN_DIMS: usize, const WEIGHT_SCALE_BITS_LOCAL: usize>
 
     /// Read parameters from stream (no parameters for activation)
     pub fn read_parameters<R: Read>(&mut self, _reader: &mut R) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    /// Write parameters to stream (no parameters for activation)
-    pub fn write_parameters<W: Write>(&self, _writer: &mut W) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -384,12 +379,12 @@ impl<const IN_DIMS: usize, const WEIGHT_SCALE_BITS_LOCAL: usize>
     /// Scalar fallback implementation
     fn propagate_scalar(&self, input: &[i32], output: &mut [u8]) {
         for i in 0..IN_DIMS {
-            let val = input[i] as i64;
-            let squared = val * val;
+            // Clamp to keep the square within 32 bits, allowing twice as many
+            // products per vector. Larger magnitudes already saturate.
+            let x = input[i].clamp(-32768, 32767);
             // Really should be /127 but we need to make it fast so we right-shift
             // by an extra 7 bits instead. Needs to be accounted for in the trainer.
-            let result = (squared >> Self::TOTAL_SHIFT).min(127);
-            output[i] = result as u8;
+            output[i] = ((x * x) >> Self::TOTAL_SHIFT).min(127) as u8;
         }
 
         // Zero padding if needed

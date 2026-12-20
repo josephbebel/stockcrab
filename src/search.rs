@@ -34,7 +34,7 @@ use crate::thread::{InfoIteration, InfoShort, RootMove, SharedState};
 use crate::thread::{
     NumaReplicatedAccessToken, SearchControl, SearchManager, TablebaseConfig, WorkerCounters,
 };
-use crate::tt::TranspositionTable;
+use crate::tt::{TTData, TranspositionTable};
 use crate::types::*;
 use crate::uci::UciEngine;
 use crate::ucioption::OptionsMap;
@@ -991,61 +991,10 @@ impl Worker {
         extended_scores
     }
 
-    /// MultiPV bookkeeping for an aborted search of PV line `pv_idx` (> 0).
-    ///
-    /// In multiPV analysis we do not let aborted searches spoil mated-in/TB loss
-    /// scores from a completed search in an earlier PV line. Hence we guard against
-    /// an aborted `pv_idx` line overtaking `pv_idx - 1` when `pv_idx - 1` is a proven
-    /// loss. Moreover, we do not trust an exact loss score from an aborted search.
-    pub fn guard_aborted_multi_pv_line(&mut self, pv_idx: usize, multi_pv: usize) {
-        let prev_score = self.root_moves[pv_idx - 1].score;
-
-        if (is_loss(prev_score) && self.root_moves[pv_idx] < self.root_moves[pv_idx - 1])
-            || self.root_moves[pv_idx].is_exact_loss()
-        {
-            let rm = &mut self.root_moves[pv_idx];
-
-            // If previousScore is exact and worse than pvIdx - 1, we can safely use it.
-            // If it is equal, we make sure it cannot overtake pvIdx - 1.
-            if rm.previous_score != -VALUE_INFINITE
-                && rm.previous_score_exact
-                && rm.previous_score <= prev_score
-            {
-                rm.score = rm.previous_score;
-                rm.uci_score = rm.previous_score;
-                rm.previous_score = -VALUE_INFINITE;
-                rm.pv = rm.previous_pv.clone();
-                rm.unset_inexact();
-            }
-            // Otherwise, if we can, we cap the score to the best possible, and mark
-            // the score as inexact (also a valid excuse for the incomplete PV).
-            else {
-                if is_loss(prev_score) {
-                    rm.score = prev_score;
-                    rm.uci_score = prev_score;
-                    rm.previous_score = -VALUE_INFINITE;
-                    rm.pv.truncate(1);
-                    rm.inexact_upper = true;
-                } else {
-                    rm.inexact_upper = false;
-                }
-
-                rm.inexact_lower = !rm.inexact_upper;
-            }
-        }
-
-        // Finally, we mark all loss scores from partially searched moves as inexact.
-        for rm in self.root_moves.iter_mut().take(multi_pv).skip(pv_idx + 1) {
-            if rm.is_exact_loss() {
-                rm.inexact_lower = true;
-            }
-        }
-    }
-
     /// Order the searched PV lines of a MultiPV analysis with the root in the
     /// tablebases (inline in C++ `iterative_deepening`).
     fn sort_tb_multi_pv(&mut self, pv_idx: usize, multi_pv: usize) {
-        if !self.root_moves[pv_idx].is_inexact() {
+        if !self.should_stop() && !self.root_moves[pv_idx].is_inexact() {
             let (mut tb_rank, score) = {
                 let searched = &self.root_moves[pv_idx];
                 (searched.tb_rank, searched.score)
@@ -1080,12 +1029,8 @@ impl Worker {
         let mut last_best_score = -VALUE_INFINITE;
         let mut last_best_pv: Vec<Move> = Vec::new();
 
-        let mut alpha: Value;
-        let mut beta: Value;
-        let mut best_value: Value;
         let mut time_reduction = 1.0;
         let mut tot_best_move_changes = 0.0;
-        let mut delta;
         let mut iter_idx = 0;
         // C++ `uciPvSent` (search.cpp): true while the last PV printed by the
         // main thread still describes the current best line.
@@ -1258,99 +1203,17 @@ impl Worker {
                 // Reset UCI info selDepth for each depth and each PV line
                 self.sel_depth = 0;
 
-                // Reset aspiration window
-                delta = 5
-                    + (self.thread_idx % 8) as i32
-                    + self.root_moves[pv_idx].mean_squared_score.abs() / 11172;
-                let avg = self.root_moves[pv_idx].average_score;
-                alpha = max(avg - delta, -VALUE_INFINITE);
-                beta = min(avg + delta, VALUE_INFINITE);
+                self.seek_mate = if self.tb_config.root_in_tb {
+                    is_decisive(self.root_moves[pv_idx].tb_score)
+                } else {
+                    self.root_moves[pv_idx].previous_score != -VALUE_INFINITE
+                        && self.root_moves[pv_idx].previous_score.abs() >= seek_mate_threshold
+                };
 
-                self.seek_mate = self.root_moves[pv_idx].previous_score != -VALUE_INFINITE
-                    && self.root_moves[pv_idx].previous_score.abs() >= seek_mate_threshold;
-
-                // Aspiration window search loop
-                // Start with a small aspiration window and, in the case of a fail
-                // high/low, enlarge the window progressively.
-                let mut failed_high_cnt = 0;
-                loop {
-                    // Adjust the effective depth searched, but ensure at least one effective increment for every
-                    // four searchAgain steps (see issue #2717).
-                    let adjusted_depth = max(
-                        1,
-                        self.root_depth - failed_high_cnt - 3 * (search_again_counter + 1) / 4,
-                    );
-
-                    // Move the position out so the search receives disjoint
-                    // mutable borrows of the worker and the board.
-                    let mut root_position = std::mem::take(&mut self.root_pos);
-                    best_value = self.search::<Root>(
-                        &mut root_position,
-                        ss,
-                        alpha,
-                        beta,
-                        adjusted_depth,
-                        false,
-                    );
-                    self.root_pos = root_position;
-
-                    // Sort moves
-                    // Bring the best move to the front. It is critical that sorting
-                    // is done with a stable algorithm because all the values but the
-                    // first and eventually the new best one is set to -VALUE_INFINITE
-                    // and we want to keep the same order for all the moves except the
-                    // new PV that goes to the front. Note that in the case of MultiPV
-                    // search the already searched PV lines are preserved.
-                    self.root_moves[pv_idx..self.pv_last].sort();
-
-                    // If search has been stopped, we break immediately. Sorting is safe because RootMoves is
-                    // still valid, although it refers to the previous iteration.
-                    if self.should_stop() {
-                        break;
-                    }
-
-                    // Report PV for failing high/low
-                    // When failing high/low give some update before a re-search. To avoid
-                    // excessive output that could hang GUIs like Fritz 19, only start
-                    // at nodes > 10M (matches C++ search.cpp)
-                    if self.is_main_thread()
-                        && multi_pv == 1
-                        && (best_value <= alpha || best_value >= beta)
-                        && self.counters.nodes.load(Ordering::Relaxed) > NODES_LIMIT_OUTPUT
-                    {
-                        let extended_scores = self.extend_tb_pvs();
-                        self.shared_state.threads.read().unwrap().main_manager_pv(
-                            self,
-                            self.tt(),
-                            self.root_depth,
-                            &extended_scores,
-                        );
-                    }
-
-                    // Adjust aspiration window
-                    // In case of failing low/high increase aspiration window and re-search, otherwise exit the loop.
-                    if best_value <= alpha {
-                        beta = alpha;
-                        alpha = max(best_value - delta, -VALUE_INFINITE);
-                        failed_high_cnt = 0;
-                        if is_main {
-                            let mgr = self.main_manager();
-                            mgr.set_stop_on_ponderhit(false);
-                        }
-                    } else if best_value >= beta {
-                        // Fail high: move alpha up toward beta and widen beta around best_value
-                        alpha = max(beta - delta, alpha);
-                        beta = min(best_value + delta, VALUE_INFINITE);
-                        failed_high_cnt += 1;
-                    } else {
-                        break;
-                    }
-
-                    delta += 49 * delta / 128;
-                }
+                self.search_aspiration_window(ss, multi_pv, search_again_counter);
 
                 if self.should_stop() && pv_idx > 0 {
-                    self.guard_aborted_multi_pv_line(pv_idx, multi_pv);
+                    recover_aborted_multipv(&mut self.root_moves, pv_idx, multi_pv);
                 }
 
                 if multi_pv > 1 {
@@ -1602,6 +1465,95 @@ impl Worker {
         uci_pv_sent
     }
 
+    /// Search the root move `pv_idx` with an aspiration window around its average score,
+    /// widening the window after each fail high or low.
+    fn search_aspiration_window(
+        &mut self,
+        ss: *mut Stack,
+        multi_pv: usize,
+        search_again_counter: i32,
+    ) {
+        let pv_idx = self.pv_idx;
+
+        // Reset aspiration window starting size
+        let average = self.root_moves[pv_idx].average_score;
+        let mut delta = 5
+            + (self.thread_idx % 8) as i32
+            + self.root_moves[pv_idx].mean_squared_score.abs() / 11172;
+        let mut alpha = max(average - delta, -VALUE_INFINITE);
+        let mut beta = min(average + delta, VALUE_INFINITE);
+
+        // Start with a small aspiration window and, in the case of a fail
+        // high/low, enlarge the window progressively.
+        let mut failed_high_cnt = 0;
+        loop {
+            // Adjust the effective depth searched, but ensure at least one
+            // effective increment for every four searchAgain steps (see issue #2717).
+            let adjusted_depth = max(
+                1,
+                self.root_depth - failed_high_cnt - 3 * (search_again_counter + 1) / 4,
+            );
+
+            // Move the position out so the search receives disjoint
+            // mutable borrows of the worker and the board.
+            let mut root_position = std::mem::take(&mut self.root_pos);
+            let best_value =
+                self.search::<Root>(&mut root_position, ss, alpha, beta, adjusted_depth, false);
+            self.root_pos = root_position;
+
+            // Bring the best move to the front. It is critical that sorting
+            // is done with a stable algorithm because all the values but the
+            // first and eventually the new best one is set to -VALUE_INFINITE
+            // and we want to keep the same order for all the moves except the
+            // new PV that goes to the front. Note that in the case of MultiPV
+            // search the already searched PV lines are preserved.
+            self.root_moves[pv_idx..self.pv_last].sort();
+
+            // If search has been stopped, we break immediately. Sorting is
+            // safe because RootMoves is still valid, although it refers to
+            // the previous iteration.
+            if self.should_stop() || (best_value > alpha && best_value < beta) {
+                return;
+            }
+
+            // When failing high/low give some update before a re-search. To avoid
+            // excessive output that could hang GUIs like Fritz 19, only start
+            // at nodes > 10M (rather than depth N, which can be reached quickly).
+            if self.is_main_thread()
+                && multi_pv == 1
+                && self.counters.nodes.load(Ordering::Relaxed) > NODES_LIMIT_OUTPUT
+            {
+                let extended_scores = self.extend_tb_pvs();
+                self.shared_state.threads.read().unwrap().main_manager_pv(
+                    self,
+                    self.tt(),
+                    self.root_depth,
+                    &extended_scores,
+                );
+            }
+
+            // In case of failing low/high increase aspiration window and re-search,
+            // otherwise exit the loop.
+            if best_value <= alpha {
+                beta = alpha;
+                alpha = max(best_value - delta, -VALUE_INFINITE);
+
+                failed_high_cnt = 0;
+                if self.is_main_thread() {
+                    self.main_manager().set_stop_on_ponderhit(false);
+                }
+            } else {
+                alpha = max(beta - delta, alpha);
+                beta = min(best_value + delta, VALUE_INFINITE);
+                failed_high_cnt += 1;
+            }
+
+            delta += 49 * delta / 128;
+
+            debug_assert!(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
+        }
+    }
+
     /// Main search function for both PV and non-PV nodes
     fn search<NT: NodeType>(
         &mut self,
@@ -1632,6 +1584,11 @@ impl Worker {
         // Limit the depth if extensions made it too large
         depth = min(depth, MAX_PLY - 1);
 
+        debug_assert!(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
+        debug_assert!(pv_node || (alpha == beta - 1));
+        debug_assert!(0 < depth && depth < MAX_PLY);
+        debug_assert!(!(pv_node && cut_node));
+
         // Nodes are counted in do_move(), as in C++.
 
         // Check for upcoming repetition
@@ -1646,11 +1603,6 @@ impl Worker {
             }
         }
 
-        debug_assert!(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
-        debug_assert!(pv_node || (alpha == beta - 1));
-        debug_assert!(0 < depth && depth < MAX_PLY);
-        debug_assert!(!(pv_node && cut_node));
-
         // The PV buffer is deliberately uninitialised (as in C++), so no ~500-byte fill per node.
         // Invariant: only the child's PV terminator protocol reads it: slot 0 is set to
         // `Move::none()` here, and every later read (`update_pv`, root PV extraction) stops at the
@@ -1658,25 +1610,17 @@ impl Worker {
         let mut pv = [core::mem::MaybeUninit::<Move>::uninit(); MAX_PLY as usize + 1];
         pv[0] = core::mem::MaybeUninit::new(Move::none());
         let pv_ptr = pv.as_mut_ptr() as *mut Move;
-        let pos_key: Key;
         let mut move_: Move;
-        let excluded_move: Move;
         let mut best_move: Move;
         let mut extension: Depth;
         let mut new_depth: Depth;
         let mut best_value: Value;
         let mut value: Value;
-        let mut eval: Value;
+        let eval: Value;
         let mut max_value: Value;
         let mut prob_cut_beta: Value;
-        let mut gives_check: bool;
         let mut improving: bool;
-        let prior_capture: bool;
         let opponent_worsening: bool;
-        let mut capture: bool;
-        let tt_capture: bool;
-        let prior_reduction: i32;
-        let mut moved_piece: Piece;
 
         let mut captures_searched = SearchedList::new();
         let mut quiets_searched = SearchedList::new();
@@ -1688,12 +1632,7 @@ impl Worker {
         unsafe {
             // Step 1. Initialize node
             (*ss).in_check = pos.checkers() != 0;
-            prior_capture = pos.captured_piece() != NO_PIECE;
-            let us = pos.side_to_move();
             (*ss).move_count = 0;
-            best_value = -VALUE_INFINITE;
-            max_value = VALUE_INFINITE;
-
             // Determine whether this node is still following the principal variation
             // from the previous iteration (used to gate IIR and some pruning).
             (*ss).follow_pv = root_node
@@ -1741,44 +1680,42 @@ impl Worker {
 
             debug_assert!(0 <= (*ss).ply && (*ss).ply < MAX_PLY);
 
+            let us = pos.side_to_move();
+            let prior_capture = pos.captured_piece() != NO_PIECE;
+            let excluded_move = (*ss).excluded_move;
+            let prior_reduction = (*ss.offset(-1)).reduction;
+
             let prev_sq = if (*ss.offset(-1)).current_move.is_ok() {
                 Some((*ss.offset(-1)).current_move.to_sq())
             } else {
                 None
             };
-
-            best_move = Move::none();
-            prior_reduction = (*ss.offset(-1)).reduction;
             (*ss.offset(-1)).reduction = 0;
             (*ss).stat_score = 0;
             (*ss.offset(2)).cutoff_cnt = 0;
             (*ss.offset(1)).prior_nmp_fail_high = 0;
 
+            best_value = -VALUE_INFINITE;
+            max_value = VALUE_INFINITE;
+            best_move = Move::none();
+
             // Step 4. Transposition table lookup
-            excluded_move = (*ss).excluded_move;
-            pos_key = pos.key();
+            let pos_key = pos.key();
             let (tt_hit, mut tt_data, tt_writer) = self.tt().probe_for_search(pos_key);
 
-            (*ss).tt_hit = tt_hit;
+            debug_assert!(tt_hit || (tt_data.mv == Move::none() && tt_data.value == VALUE_NONE));
 
-            tt_data.mv = if root_node {
-                self.root_moves[self.pv_idx].pv[0]
-            } else if tt_hit {
-                tt_data.mv
-            } else {
-                Move::none()
-            };
-            tt_data.value = if tt_hit {
-                value_from_tt(tt_data.value, (*ss).ply, pos.rule50_count())
-            } else {
-                VALUE_NONE
-            };
+            (*ss).tt_hit = tt_hit;
+            if root_node {
+                tt_data.mv = self.root_moves[self.pv_idx].pv[0];
+            }
+            tt_data.value = value_from_tt(tt_data.value, (*ss).ply, pos.rule50_count());
             (*ss).tt_pv = if excluded_move != Move::none() {
                 (*ss).tt_pv
             } else {
-                pv_node || (tt_hit && tt_data.is_pv)
+                pv_node || tt_data.is_pv
             };
-            tt_capture = tt_data.mv.is_ok() && pos.capture_stage(tt_data.mv);
+            let tt_capture = tt_data.mv.is_ok() && pos.capture_stage(tt_data.mv);
 
             // Step 5. Static evaluation of the position
             let mut unadjusted_static_eval = VALUE_NONE;
@@ -1795,46 +1732,35 @@ impl Worker {
             } else if excluded_move != Move::none() {
                 unadjusted_static_eval = (*ss).static_eval;
                 eval = (*ss).static_eval;
-            } else if (*ss).tt_hit {
-                // Never assume anything about values stored in TT
-                unadjusted_static_eval = tt_data.eval;
-                if !is_valid(unadjusted_static_eval) {
-                    unadjusted_static_eval = self.evaluate(pos);
-                }
-
-                (*ss).static_eval =
-                    to_corrected_static_eval(unadjusted_static_eval, correction_value);
-                eval = (*ss).static_eval;
-
-                // ttValue can be used as a better position evaluation
-                if is_valid(tt_data.value)
-                    && (tt_data.bound
-                        & if tt_data.value > eval {
-                            Bound::LOWER
-                        } else {
-                            Bound::UPPER
-                        })
-                        != Bound::NONE
-                {
-                    eval = tt_data.value;
-                }
             } else {
-                unadjusted_static_eval = self.evaluate(pos);
+                // Never assume anything about values stored in TT
+                unadjusted_static_eval = if tt_hit && is_valid(tt_data.eval) {
+                    tt_data.eval
+                } else {
+                    self.evaluate(pos)
+                };
                 (*ss).static_eval =
                     to_corrected_static_eval(unadjusted_static_eval, correction_value);
-                eval = (*ss).static_eval;
+                // ttValue can be used as a better position evaluation
+                eval = if tt_hit && supports_eval_adjustment(&tt_data, (*ss).static_eval) {
+                    tt_data.value
+                } else {
+                    (*ss).static_eval
+                };
 
                 // Static evaluation is saved as it was before adjustment by correction history
-                tt_writer.write(
-                    pos_key,
-                    VALUE_NONE,
-                    (*ss).tt_pv,
-                    Bound::NONE,
-                    DEPTH_UNSEARCHED,
-                    Move::none(),
-                    unadjusted_static_eval,
-                    self.tt().generation(),
-                );
+                if !tt_hit {
+                    tt_writer.write(
+                        pos_key,
+                        VALUE_NONE,
+                        (*ss).tt_pv,
+                        Bound::NONE,
+                        DEPTH_UNSEARCHED,
+                        Move::none(),
+                        unadjusted_static_eval,
+                        self.tt().generation(),
+                    );
+                }
             }
 
             // Set up the improving flag, which is true if current static evaluation is
@@ -1843,17 +1769,20 @@ impl Worker {
             // false otherwise. The improving flag is used in various pruning heuristics.
             // Similarly, opponentWorsening is true if our static evaluation is better
             // for us than at the last ply.
+            let static_eval_diff =
+                if is_valid((*ss.offset(-1)).static_eval) && is_valid((*ss).static_eval) {
+                    (*ss.offset(-1)).static_eval + (*ss).static_eval
+                } else {
+                    0
+                };
             improving = (*ss).static_eval > (*ss.offset(-2)).static_eval;
-            opponent_worsening = (*ss).static_eval > -(*ss.offset(-1)).static_eval;
+            opponent_worsening = static_eval_diff > 0;
 
             // Hindsight adjustment of reductions based on static evaluation difference
             if prior_reduction >= 3 && !opponent_worsening {
                 depth += 1;
             }
-            if prior_reduction >= 2
-                && depth >= 2
-                && (*ss).static_eval + (*ss.offset(-1)).static_eval > 166
-            {
+            if prior_reduction >= 2 && depth >= 2 && static_eval_diff > 166 {
                 depth -= 1;
             }
 
@@ -1941,92 +1870,51 @@ impl Worker {
             }
 
             // Step 7. Tablebases probe
-            if !root_node && excluded_move == Move::none() && self.tb_config.cardinality > 0 {
-                let pieces_count = (pos.pieces_of_color(Color::White)
-                    | pos.pieces_of_color(Color::Black))
-                .count_ones() as i32;
+            if !root_node
+                && excluded_move == Move::none()
+                && can_probe_tablebase(pos, depth, &self.tb_config)
+            {
+                let mut err = ProbeState::Fail;
+                let wdl = self.tb_config.tables.probe_wdl(pos, &mut err);
 
-                if pieces_count <= self.tb_config.cardinality as i32
-                    && (pieces_count < self.tb_config.cardinality as i32
-                        || depth >= self.tb_config.probe_depth)
-                    && pos.rule50_count() == 0
-                    && pos.castling_rights(Color::White) == CastlingRights::empty()
-                    && pos.castling_rights(Color::Black) == CastlingRights::empty()
-                {
-                    let mut err = ProbeState::Fail;
-                    let wdl = self.tb_config.tables.probe_wdl(pos, &mut err);
+                // Force check of time on the next occasion
+                if self.is_main_thread() {
+                    self.main_manager().reset_calls_cnt();
+                }
 
-                    // Force check of time on next occasion
-                    if self.is_main_thread() {
-                        // Reset call counter to ensure time check on next occasion
-                        self.main_manager().reset_calls_cnt();
+                if err != ProbeState::Fail {
+                    self.counters.tb_hits.fetch_add(1, Ordering::Relaxed);
+
+                    let (tb_value, bound) =
+                        tablebase_score(wdl, (*ss).ply, self.tb_config.use_rule50);
+
+                    if bound == Bound::EXACT
+                        || (if bound == Bound::LOWER {
+                            tb_value >= beta
+                        } else {
+                            tb_value <= alpha
+                        })
+                    {
+                        tt_writer.write(
+                            pos_key,
+                            value_to_tt(tb_value, (*ss).ply),
+                            (*ss).tt_pv,
+                            bound,
+                            min(MAX_PLY - 1, depth + 6),
+                            Move::none(),
+                            VALUE_NONE,
+                            self.tt().generation(),
+                        );
+
+                        return tb_value;
                     }
 
-                    if err != ProbeState::Fail {
-                        self.counters.tb_hits.fetch_add(1, Ordering::Relaxed);
-
-                        let draw_score = if self.tb_config.use_rule50 { 1 } else { 0 };
-
-                        // Convert WDL to score
-                        let draw_wdl_pos = if draw_score == 0 {
-                            WDLScore::WDLDraw
+                    if pv_node {
+                        if bound == Bound::LOWER {
+                            best_value = tb_value;
+                            alpha = max(alpha, best_value);
                         } else {
-                            WDLScore::WDLCursedWin
-                        };
-                        let draw_wdl_neg = if draw_score == 0 {
-                            WDLScore::WDLDraw
-                        } else {
-                            WDLScore::WDLBlessedLoss
-                        };
-
-                        // C++ search.cpp: Value tbValue = VALUE_TB - ss->ply;
-                        let tb_base = VALUE_TB - (*ss).ply;
-                        // Use the range VALUE_TB to VALUE_TB_WIN_IN_MAX_PLY to score
-                        let tb_value = if wdl < draw_wdl_neg {
-                            -tb_base
-                        } else if wdl > draw_wdl_pos {
-                            tb_base
-                        } else {
-                            VALUE_DRAW + 2 * wdl as i32 * draw_score
-                        };
-
-                        let tb_bound = if wdl < draw_wdl_neg {
-                            Bound::UPPER
-                        } else if wdl > draw_wdl_pos {
-                            Bound::LOWER
-                        } else {
-                            Bound::EXACT
-                        };
-
-                        // The TB bound is conclusive for this window: store it and return.
-                        if tb_bound == Bound::EXACT
-                            || (tb_bound == Bound::LOWER && tb_value >= beta)
-                            || (tb_bound == Bound::UPPER && tb_value <= alpha)
-                        {
-                            // C++ uses the TTWriter returned by the earlier probe so
-                            // that the cluster replacement policy is respected; writing
-                            // to the cluster's first entry would always clobber slot 0.
-                            tt_writer.write(
-                                pos_key,
-                                value_to_tt(tb_value, (*ss).ply),
-                                (*ss).tt_pv,
-                                tb_bound,
-                                min(MAX_PLY - 1, depth + 6),
-                                Move::none(),
-                                VALUE_NONE,
-                                self.tt().generation(),
-                            );
-
-                            return tb_value;
-                        }
-
-                        if pv_node {
-                            if tb_bound == Bound::LOWER {
-                                best_value = tb_value;
-                                alpha = max(alpha, best_value);
-                            } else {
-                                max_value = tb_value;
-                            }
+                            max_value = tb_value;
                         }
                     }
                 }
@@ -2042,8 +1930,7 @@ impl Worker {
                     && !(*ss.offset(-1)).in_check
                     && !prior_capture
                 {
-                    let eval_diff =
-                        (-((*ss.offset(-1)).static_eval + (*ss).static_eval)).clamp(-191, 177) + 60;
+                    let eval_diff = (-static_eval_diff).clamp(-191, 177) + 60;
                     // SAFETY: !us is 0 or 1, raw() is u16 (0-65535)
                     {
                         self.main_history
@@ -2167,7 +2054,7 @@ impl Worker {
                 // Step 11. Internal iterative reductions
                 // At sufficient depth, reduce depth for PV/Cut nodes without a TTMove.
                 // (*Scaler) Making IIR more aggressive scales poorly.
-                if !(*ss).follow_pv && !all_node && depth >= 6 && tt_data.mv == Move::none() {
+                if !all_node && depth >= 6 && tt_data.mv == Move::none() {
                     depth -= 1;
                 }
 
@@ -2202,9 +2089,7 @@ impl Worker {
 
                         debug_assert!(pos.capture_stage(mv));
 
-                        let gives_check = pos.gives_check(mv);
-                        capture = true;
-                        self.do_move(pos, mv, gives_check, capture, ss);
+                        self.do_move(pos, mv, pos.gives_check(mv), true, ss);
 
                         value = -self.qsearch::<NonPV>(
                             pos,
@@ -2336,9 +2221,9 @@ impl Worker {
                 }
 
                 extension = 0;
-                capture = pos.capture_stage(move_);
-                moved_piece = pos.moved_piece(move_);
-                gives_check = pos.gives_check(move_);
+                let capture = pos.capture_stage(move_);
+                let gives_check = pos.gives_check(move_);
+                let moved_piece = pos.moved_piece(move_);
 
                 // Calculate new depth
                 // Calculate new depth for this move
@@ -2749,72 +2634,25 @@ impl Worker {
                         .find(|rm| rm.pv[0] == move_)
                         .unwrap();
 
-                    let nodes_now = self.counters.nodes.load(Ordering::Relaxed);
-                    rm.effort += nodes_now - node_count;
+                    rm.update_statistics(
+                        value,
+                        self.counters.nodes.load(Ordering::Relaxed) - node_count,
+                    );
 
-                    let n = nodes_now - node_count;
-                    let e_prev = (rm.effort - n).max(1);
-
-                    // Dynamic EMA parameters for root move
-                    // Exponential moving average parameters for root move
-                    const SCALE: u64 = 32;
-                    const CHI_NUMERATOR: u64 = 3;
-                    const CHI_DENOMINATOR: u64 = 2; // Chi = 3/2 = 1.5
-                    const MIN_WEIGHT: u64 = 12; // 37.5% minimum weight
-                    const MAX_WEIGHT: u64 = 24; // 75% maximum weight
-
-                    let w = ((SCALE * n * CHI_DENOMINATOR)
-                        / (n * CHI_DENOMINATOR + CHI_NUMERATOR * e_prev))
-                        .clamp(MIN_WEIGHT, MAX_WEIGHT);
-                    let w_mss = w.min(16);
-                    let v2 = value as i64 * value.abs() as i64;
-
-                    // The following expressions intentionally use wrapping u64 arithmetic
-                    // to bit-for-bit match C++ (int * unsigned long) semantics.
-                    if rm.average_score == -VALUE_INFINITE {
-                        rm.average_score = value;
-                    } else {
-                        rm.average_score = ((value as u64)
-                            .wrapping_mul(w)
-                            .wrapping_add((rm.average_score as u64).wrapping_mul(SCALE - w))
-                            / SCALE) as i32;
-                    }
-
-                    if rm.mean_squared_score == -VALUE_INFINITE * VALUE_INFINITE {
-                        rm.mean_squared_score = value * value.abs();
-                    } else {
-                        rm.mean_squared_score = ((v2 as u64).wrapping_mul(w_mss).wrapping_add(
-                            (rm.mean_squared_score as i64 as u64).wrapping_mul(SCALE - w_mss),
-                        ) / SCALE) as i32;
-                    }
-
-                    // Always update score for root moves (matches C++ search.cpp)
-                    // Only update PV if move beats alpha or is first move
+                    // PV move or new best move?
                     if move_count == 1 || value > alpha {
-                        rm.score = value;
-                        rm.uci_score = value;
-                        rm.sel_depth = self.sel_depth;
-                        rm.unset_inexact();
-
-                        if value >= beta {
-                            rm.inexact_lower = true;
-                            rm.uci_score = beta;
-                        } else if value <= alpha {
-                            rm.inexact_upper = true;
-                            rm.uci_score = alpha;
-                        }
-
-                        rm.pv.clear();
-                        rm.pv.push(move_);
-
                         debug_assert!(!(*ss.offset(1)).pv.is_null());
+                        rm.update_pv(
+                            value,
+                            alpha,
+                            beta,
+                            self.sel_depth,
+                            pv_slice((*ss.offset(1)).pv),
+                        );
 
-                        let mut m = (*ss.offset(1)).pv;
-                        while *m != Move::none() {
-                            rm.pv.push(*m);
-                            m = m.offset(1);
-                        }
-
+                        // We record how often the best move has been changed in each iteration.
+                        // This information is used for time management. In MultiPV mode,
+                        // we must take care to only do this for the first PV line.
                         if move_count > 1 && self.pv_idx == 0 {
                             self.counters
                                 .best_move_changes
@@ -2844,20 +2682,19 @@ impl Worker {
                             update_pv((*ss).pv, move_, (*ss.offset(1)).pv);
                         }
 
-                        if value >= beta {
+                        if value < beta {
+                            // Reduce other moves if we have found at least one score improvement
+                            if depth > 3 && depth < 12 && !is_decisive(value) {
+                                depth -= 3;
+                            }
+
+                            debug_assert!(depth > 0);
+                            alpha = value; // Update alpha here!
+                        } else {
                             // (*Scaler) Infrequent and small updates scale well
                             (*ss).cutoff_cnt += ((extension < 2) || pv_node) as i32;
-                            debug_assert!(value >= beta);
-                            break;
+                            break; // Fail high
                         }
-
-                        // Reduce other moves if we have found at least one score improvement
-                        if depth > 3 && depth < 12 && !is_decisive(value) {
-                            depth -= 3;
-                        }
-
-                        debug_assert!(depth > 0);
-                        alpha = value;
                     }
                 }
 
@@ -2883,7 +2720,7 @@ impl Worker {
             );
 
             // Adjust best value for fail high cases
-            if best_value >= beta && !is_decisive(best_value) && !is_decisive(alpha) {
+            if !is_decisive(best_value) && best_value > beta && !is_decisive(alpha) {
                 // SAFETY: depth >= 1 in search, so depth + 1 >= 2: no division by zero and
                 // no `i32::MIN / -1` overflow. The hint lets LLVM drop both checks.
                 core::hint::assert_unchecked(depth >= 1);
@@ -3023,11 +2860,8 @@ impl Worker {
         }
     }
 
-    // Quiescence search
-    /// Quiescence search function, which is called by the main search function with depth zero, or
-    /// recursively with further decreasing depth. With depth <= 0, we "should" be using static eval only,
-    /// but tactical moves may confuse the static eval. To fight this horizon effect, we implement this
-    /// qsearch of tactical moves only.
+    /// Quiescence search extends the main search with tactical moves to reduce
+    /// the horizon effect when static evaluation alone would be misleading.
     fn qsearch<NT: NodeType>(
         &mut self,
         pos: &mut Position,
@@ -3036,7 +2870,7 @@ impl Worker {
         beta: Value,
     ) -> Value {
         let pv_node = NT::IS_PV;
-        debug_assert!(alpha >= -VALUE_INFINITE && alpha < beta && beta <= VALUE_INFINITE);
+        debug_assert!(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
         debug_assert!(pv_node || (alpha == beta - 1));
 
         // Nodes are counted in do_move(), as in C++.
@@ -3064,9 +2898,6 @@ impl Worker {
             let mut best_value: Value;
             let mut value: Value;
             let futility_base: Value;
-
-            let mut gives_check: bool;
-            let mut capture: bool;
             let mut move_count: i32;
 
             // Step 1. Initialize node
@@ -3099,14 +2930,11 @@ impl Worker {
             // Step 3. Transposition table lookup
             let pos_key: Key = pos.key();
             let (tt_hit, mut tt_data, tt_writer) = self.tt().probe_for_search(pos_key);
+
+            debug_assert!(tt_hit || (tt_data.mv == Move::none() && tt_data.value == VALUE_NONE));
+
             (*ss).tt_hit = tt_hit;
-            tt_data.mv = if tt_hit { tt_data.mv } else { Move::none() };
-            tt_data.value = if tt_hit {
-                value_from_tt(tt_data.value, (*ss).ply, pos.rule50_count())
-            } else {
-                VALUE_NONE
-            };
-            let pv_hit: bool = tt_hit && tt_data.is_pv;
+            tt_data.value = value_from_tt(tt_data.value, (*ss).ply, pos.rule50_count());
 
             // TT cutoff
             if !pv_node
@@ -3131,33 +2959,24 @@ impl Worker {
             } else {
                 let correction_value = self.correction_value(pos, ss);
 
-                if (*ss).tt_hit {
-                    unadjusted_static_eval = tt_data.eval;
-                    if !is_valid(unadjusted_static_eval) {
-                        unadjusted_static_eval = self.evaluate(pos);
-                    }
-                    (*ss).static_eval =
-                        to_corrected_static_eval(unadjusted_static_eval, correction_value);
-                    best_value = (*ss).static_eval;
-
-                    if is_valid(tt_data.value)
-                        && !is_decisive(tt_data.value)
-                        && (tt_data.bound
-                            & if tt_data.value > best_value {
-                                Bound::LOWER
-                            } else {
-                                Bound::UPPER
-                            })
-                            != Bound::NONE
-                    {
-                        best_value = tt_data.value;
-                    }
+                // Never assume anything about values stored in TT
+                unadjusted_static_eval = if tt_hit && is_valid(tt_data.eval) {
+                    tt_data.eval
                 } else {
-                    unadjusted_static_eval = self.evaluate(pos);
-                    (*ss).static_eval =
-                        to_corrected_static_eval(unadjusted_static_eval, correction_value);
-                    best_value = (*ss).static_eval;
-                }
+                    self.evaluate(pos)
+                };
+                (*ss).static_eval =
+                    to_corrected_static_eval(unadjusted_static_eval, correction_value);
+
+                // ttValue can be used as a better position evaluation
+                best_value = if tt_hit
+                    && supports_eval_adjustment(&tt_data, (*ss).static_eval)
+                    && !is_decisive(tt_data.value)
+                {
+                    tt_data.value
+                } else {
+                    (*ss).static_eval
+                };
 
                 // Stand pat
                 if best_value >= beta {
@@ -3169,7 +2988,7 @@ impl Worker {
                             pos_key,
                             VALUE_NONE,
                             false,
-                            Bound::LOWER,
+                            Bound::NONE,
                             DEPTH_UNSEARCHED,
                             Move::none(),
                             unadjusted_static_eval,
@@ -3221,8 +3040,8 @@ impl Worker {
                 }
                 debug_assert!(move_.is_ok());
 
-                gives_check = pos.gives_check(move_);
-                capture = pos.capture_stage(move_);
+                let gives_check = pos.gives_check(move_);
+                let capture = pos.capture_stage(move_);
 
                 move_count += 1;
 
@@ -3324,7 +3143,7 @@ impl Worker {
             tt_writer.write(
                 pos_key,
                 value_to_tt(best_value, (*ss).ply),
-                pv_hit,
+                tt_data.is_pv,
                 if best_value >= beta {
                     Bound::LOWER
                 } else {
@@ -3891,6 +3710,73 @@ unsafe fn update_pv(pv: *mut Move, mv: Move, child_pv: *const Move) {
     }
 }
 
+/// MultiPV bookkeeping for an aborted search of PV line `pv_idx` (> 0).
+pub fn recover_aborted_multipv(moves: &mut RootMoves, pv_idx: usize, multi_pv: usize) {
+    debug_assert!(pv_idx > 0 && pv_idx < multi_pv);
+
+    let (completed, rest) = moves.split_at_mut(pv_idx);
+    let completed = &completed[pv_idx - 1];
+    let current = &mut rest[0];
+    let completed_loss = is_loss(completed.score);
+
+    // In multiPV analysis we do not let aborted searches spoil
+    // mated-in/TB loss scores from a completed search in an earlier
+    // PV line. Hence we guard against an aborted pvIdx line overtaking
+    // pvIdx - 1 when pvIdx - 1 is a proven loss. Moreover, we do not
+    // trust an exact loss score from an aborted search.
+    if (completed_loss && *current < *completed) || current.is_exact_loss() {
+        // If previousScore is exact and worse than pvIdx - 1, we
+        // can safely use it. If it is equal, we make sure it cannot
+        // overtake pvIdx - 1.
+        if current.previous_score != -VALUE_INFINITE
+            && current.previous_score_exact
+            && current.previous_score <= completed.score
+        {
+            current.score = current.previous_score;
+            current.uci_score = current.previous_score;
+            current.pv.clone_from(&current.previous_pv);
+            current.unset_inexact();
+            current.previous_score = -VALUE_INFINITE;
+        }
+        // Otherwise, if we can, we cap the score to the best possible, and mark
+        // the score as inexact (also a valid excuse for the incomplete PV).
+        else {
+            if completed_loss {
+                current.score = completed.score;
+                current.uci_score = completed.score;
+                current.previous_score = -VALUE_INFINITE;
+                current.pv.truncate(1);
+            }
+            current.inexact_upper = completed_loss;
+            current.inexact_lower = !completed_loss;
+        }
+    }
+
+    // Finally, we mark all loss scores from partially searched moves as inexact.
+    for rm in moves.iter_mut().take(multi_pv).skip(pv_idx + 1) {
+        if rm.is_exact_loss() {
+            rm.inexact_lower = true;
+        }
+    }
+}
+
+/// The moves of a PV buffer, up to its `Move::none()` terminator.
+///
+/// # Safety
+/// `pv` points at a PV buffer terminated with `Move::none()` that outlives the result and is
+/// not written while it is borrowed.
+unsafe fn pv_slice<'a>(pv: *const Move) -> &'a [Move] {
+    // SAFETY: the buffer is terminated (caller's contract), so every read up to and including
+    // the terminator is inside it, and the first `len` moves are initialised.
+    unsafe {
+        let mut len = 0;
+        while *pv.add(len) != Move::none() {
+            len += 1;
+        }
+        core::slice::from_raw_parts(pv, len)
+    }
+}
+
 fn is_valid(v: Value) -> bool {
     v != VALUE_NONE
 }
@@ -3942,6 +3828,45 @@ fn mated_in(ply: Ply) -> Value {
 fn to_corrected_static_eval(unadjusted: Value, correction: Value) -> Value {
     (unadjusted + correction / 131072)
         .clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
+}
+
+#[inline(always)]
+fn supports_eval_adjustment(tt_data: &TTData, static_eval: Value) -> bool {
+    is_valid(tt_data.value)
+        && (tt_data.bound
+            & if tt_data.value > static_eval {
+                Bound::LOWER
+            } else {
+                Bound::UPPER
+            })
+            != Bound::NONE
+}
+
+#[inline(always)]
+fn can_probe_tablebase(pos: &Position, depth: Depth, config: &TablebaseConfig) -> bool {
+    if config.cardinality == 0 {
+        return false;
+    }
+
+    let pieces = pos.count_all_pieces() as u32;
+    pieces <= config.cardinality
+        && (pieces < config.cardinality || depth >= config.probe_depth)
+        && pos.rule50_count() == 0
+        && !pos.can_castle(CastlingRights::ANY_CASTLING)
+}
+
+fn tablebase_score(wdl: WDLScore, ply: i32, use_rule50: bool) -> (Value, Bound) {
+    let draw_range = if use_rule50 { 1 } else { 0 };
+    let wdl = wdl as i32;
+    // Use the range VALUE_TB to VALUE_TB_WIN_IN_MAX_PLY to score
+    if wdl < -draw_range {
+        return (-VALUE_TB + ply, Bound::UPPER);
+    }
+    if wdl > draw_range {
+        return (VALUE_TB - ply, Bound::LOWER);
+    }
+
+    (VALUE_DRAW + 2 * wdl, Bound::EXACT)
 }
 
 fn piece_value(piece: Piece) -> Value {
@@ -4116,8 +4041,19 @@ pub fn syzygy_extend_pv(
         // The winning side tries to minimize DTZ, the losing side maximizes it
         let config = rank_root_moves(options, pos, &mut legal_moves, true);
 
+        if !config.root_in_tb {
+            break;
+        }
+
+        // If the best move only draws, so does the PV. Without DTZ we do not follow
+        // it, and without the 50-move rule nothing would end it, so we stop here
+        if legal_moves[0].tb_score == VALUE_DRAW && (!config.dtz_ranked || !rule50) {
+            *score = VALUE_DRAW;
+            break;
+        }
+
         // If DTZ is not available we might not find a mate, so we bail out
-        if !config.root_in_tb || config.cardinality > 0 {
+        if !config.dtz_ranked {
             break;
         }
 
@@ -4129,7 +4065,7 @@ pub fn syzygy_extend_pv(
 
     // Handle exceptional case where position is draw due to 50-move rule
     // This can happen if reached with non-optimal 50-move counter
-    // Finding a draw in this function is an exceptional case, that cannot happen when rule50 is false or
+    // Finding a draw in this function is an exceptional case, that cannot happen
     // during engine game play, since we have a winning score, and play correctly
     // with TB support. However, it can be that a position is draw due to the 50 move
     // rule if it has been reached on the board with a non-optimal 50 move counter
@@ -4139,7 +4075,12 @@ pub fn syzygy_extend_pv(
     // We adjust the score to match the found PV. Note that a TB loss score can be
     // displayed if the engine did not find a drawing move yet, but eventually search
     // will figure it out (e.g. 1kq5/q2r4/5K2/8/8/8/8/7Q w - - 96 1 )
-    if pos.is_draw(0) {
+    let draw = if rule50 {
+        pos.is_draw(0)
+    } else {
+        pos.is_repetition(0)
+    };
+    if draw {
         *score = VALUE_DRAW;
     }
 

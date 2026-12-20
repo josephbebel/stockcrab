@@ -54,6 +54,14 @@ pub mod bitboard;
 pub(crate) mod bitboard_fast;
 pub mod engine;
 pub mod evaluate;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+))]
+pub mod geometry;
 pub mod history;
 pub mod misc;
 pub mod movegen;
@@ -74,3 +82,4 @@ pub mod tune;
 pub mod types;
 pub mod uci;
 pub mod ucioption;
+pub mod zobrist;

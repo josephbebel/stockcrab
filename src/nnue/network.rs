@@ -24,7 +24,7 @@ use core::alloc::Layout;
 use core::ptr;
 use std::alloc::{alloc_zeroed, dealloc};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -67,10 +67,6 @@ fn read_little_endian_u32<R: Read>(reader: &mut R) -> io::Result<u32> {
     Ok(u32::from_le_bytes(buf))
 }
 
-fn write_little_endian_u32<W: Write>(writer: &mut W, value: u32) -> io::Result<()> {
-    writer.write_all(&value.to_le_bytes())
-}
-
 fn read_little_endian_u16<R: Read>(reader: &mut R) -> io::Result<u16> {
     let mut buf = [0u8; 2];
     reader.read_exact(&mut buf)?;
@@ -93,22 +89,10 @@ pub(super) fn read_little_endian_i16<R: Read>(reader: &mut R, out: &mut [i16]) -
     Ok(())
 }
 
-/// Write little-endian i16 values.
-pub(super) fn write_little_endian_i16<W: Write>(writer: &mut W, values: &[i16]) -> io::Result<()> {
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    writer.write_all(&bytes)
-}
-
 /// Read raw i8 values (little-endian/direct bytes) - used for threat weights in SFNNv10
 pub(super) fn read_little_endian_i8<R: Read>(reader: &mut R, out: &mut [i8]) -> io::Result<()> {
     // Read directly as bytes (i8 is just signed interpretation of u8)
     reader.read_exact(bytemuck::cast_slice_mut(out))
-}
-
-/// Write raw i8 values (little-endian/direct bytes) - used for threat weights in SFNNv10
-pub(super) fn write_little_endian_i8<W: Write>(writer: &mut W, values: &[i8]) -> io::Result<()> {
-    // Write directly as bytes (i8 is just signed interpretation of u8)
-    writer.write_all(bytemuck::cast_slice(values))
 }
 
 /// Owning pointer to one heap-allocated `T` (upstream's `LargePagePtr`; large pages are not
@@ -367,7 +351,6 @@ impl Network {
         let eval_file = EvalFile {
             default_name: EVAL_FILE_DEFAULT_NAME.to_string(),
             current: String::new(),
-            net_description: String::new(),
         };
 
         // As in C++, a new network owns no weights: a load path allocates them. Building a
@@ -392,6 +375,28 @@ impl Network {
         // The layer stacks are allocated by `read_layers`, once the layer-stack table has
         // said how many the file stores.
         self.network = None;
+    }
+
+    /// Write the embedded network file to `filename`, or to the default net name.
+    pub fn export_embedded(filename: Option<&Path>) {
+        let data = embedded::EMBEDDED_NNUE_DATA;
+        // The single-byte placeholder stands for C++'s empty `gEmbeddedNNUESize`.
+        if data.len() > 1 {
+            let actual_filename =
+                filename.map_or_else(|| PathBuf::from(EVAL_FILE_DEFAULT_NAME), Path::to_path_buf);
+            let msg = if std::fs::write(&actual_filename, data).is_ok() {
+                format!(
+                    "Network saved successfully to {}",
+                    actual_filename.display()
+                )
+            } else {
+                "Failed to export a net".to_string()
+            };
+            crate::uci::UciEngine::write_stdout_bytes(format!("{msg}\n").as_bytes());
+            return;
+        }
+
+        crate::uci::UciEngine::write_stdout_bytes(b"No embedded network to export\n");
     }
 
     /// Load network from file or embedded data
@@ -460,9 +465,8 @@ impl Network {
         let file = File::open(path)?;
 
         #[cfg(unix)]
-        if let Some(description) = self.load_into_shared(&file)? {
+        if self.load_into_shared(&file)? {
             self.eval_file.current = name.to_string();
-            self.eval_file.net_description = description;
             return Ok(());
         }
 
@@ -474,9 +478,8 @@ impl Network {
 
         let mut reader = BufReader::with_capacity(1 << 20, file);
 
-        if let Some(description) = self.load_from_stream(&mut reader)? {
+        if self.load_from_stream(&mut reader)? {
             self.eval_file.current = name.to_string();
-            self.eval_file.net_description = description;
             Ok(())
         } else {
             Err(io::Error::new(
@@ -501,9 +504,8 @@ impl Network {
 
         let mut cursor = Cursor::new(data);
 
-        if let Some(description) = self.load_from_stream(&mut cursor)? {
+        if self.load_from_stream(&mut cursor)? {
             self.eval_file.current = self.eval_file.default_name.clone();
-            self.eval_file.net_description = description;
             Ok(())
         } else {
             Err(io::Error::new(
@@ -528,29 +530,28 @@ impl Network {
     /// the file; it is written last and stays zero if parsing failed, so a failed
     /// parse is never mistaken for a usable region by a later process.
     ///
-    /// Returns `Ok(None)` when this path does not apply (header mismatch, no
+    /// Returns `Ok(false)` when this path does not apply (header mismatch, no
     /// shared or local region available, or a region left behind by a failed
     /// parse) so the caller can fall back to the generic path, which reports the
     /// error exactly as before.
     #[cfg(unix)]
-    fn load_into_shared(&mut self, file: &File) -> io::Result<Option<String>> {
+    fn load_into_shared(&mut self, file: &File) -> io::Result<bool> {
         use std::io::{Seek, SeekFrom};
 
         const TRAILER: usize = CACHE_LINE_SIZE;
         let mut file = file;
 
         // Validate the headers exactly as `read_parameters` does.
-        let (description, ft_start) = {
+        let ft_start = {
             let mut reader = BufReader::new(file);
-            let (hash_value, description) = self.read_header(&mut reader)?;
+            let hash_value = self.read_header(&mut reader)?;
             if hash_value != self.hash || !self.read_layer_stack_table(&mut reader)? {
-                return Ok(None);
+                return Ok(false);
             }
             if read_little_endian_u32(&mut reader)? != FeatureTransformer::get_hash_value() {
-                return Ok(None);
+                return Ok(false);
             }
-            let ft_start = reader.stream_position()?;
-            (description, ft_start)
+            reader.stream_position()?
         };
 
         // Content key: hash of the file, chunked so it streams in constant space.
@@ -612,7 +613,7 @@ impl Network {
             _ => 0,
         };
         if layers_start == 0 {
-            return Ok(None);
+            return Ok(false);
         }
 
         self.feature_transformer = Some(LargePagePtr::new(FeatureTransformer::from_shared_region(
@@ -623,22 +624,18 @@ impl Network {
         file.seek(SeekFrom::Start(layers_start))?;
         let mut reader = BufReader::new(file);
         self.read_layers(&mut reader)?;
-        Ok(Some(description))
+        Ok(true)
     }
 
     /// Load network from a stream
-    fn load_from_stream<R: Read>(&mut self, reader: &mut R) -> io::Result<Option<String>> {
+    fn load_from_stream<R: Read>(&mut self, reader: &mut R) -> io::Result<bool> {
         self.initialize();
 
-        let mut description = String::new();
-        match self.read_parameters(reader, &mut description) {
-            Ok(true) => {
-                self.publish_shared_weights();
-                Ok(Some(description))
-            }
-            Ok(false) => Ok(None),
-            Err(e) => Err(e),
+        let loaded = self.read_parameters(reader)?;
+        if loaded {
+            self.publish_shared_weights();
         }
+        Ok(loaded)
     }
 
     /// Move the freshly-loaded feature transformer weights into shared memory.
@@ -701,8 +698,9 @@ impl Network {
         }
     }
 
-    /// Read network header
-    fn read_header<R: Read>(&self, reader: &mut R) -> io::Result<(u32, String)> {
+    /// Read network header. It also holds a text description of the net, which the
+    /// engine does not use, so the description is skipped.
+    fn read_header<R: Read>(&self, reader: &mut R) -> io::Result<u32> {
         let version = read_little_endian_u32(reader)?;
         if version != VERSION {
             return Err(io::Error::new(
@@ -712,45 +710,22 @@ impl Network {
         }
 
         let hash_value = read_little_endian_u32(reader)?;
-        let mut remaining = read_little_endian_u32(reader)? as usize;
-        let mut description = Vec::new();
-        let mut buffer = [0u8; 4096];
+        let size = u64::from(read_little_endian_u32(reader)?);
 
-        while remaining > 0 {
-            let want = remaining.min(buffer.len());
-            reader.read_exact(&mut buffer[..want])?;
-            description.extend_from_slice(&buffer[..want]);
-            remaining -= want;
+        // Skip the net description
+        if io::copy(&mut reader.take(size), &mut io::sink())? != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Truncated network header",
+            ));
         }
 
-        Ok((
-            hash_value,
-            String::from_utf8_lossy(&description).to_string(),
-        ))
-    }
-
-    /// Write network header
-    fn write_header<W: Write>(
-        &self,
-        writer: &mut W,
-        hash_value: u32,
-        description: &str,
-    ) -> io::Result<()> {
-        write_little_endian_u32(writer, VERSION)?;
-        write_little_endian_u32(writer, hash_value)?;
-        write_little_endian_u32(writer, description.len() as u32)?;
-        writer.write_all(description.as_bytes())?;
-        Ok(())
+        Ok(hash_value)
     }
 
     /// Read network parameters
-    fn read_parameters<R: Read>(
-        &mut self,
-        reader: &mut R,
-        description: &mut String,
-    ) -> io::Result<bool> {
-        let (hash_value, desc) = self.read_header(reader)?;
-        *description = desc;
+    fn read_parameters<R: Read>(&mut self, reader: &mut R) -> io::Result<bool> {
+        let hash_value = self.read_header(reader)?;
 
         if hash_value != self.hash || !self.read_layer_stack_table(reader)? {
             return Ok(false);
@@ -838,84 +813,6 @@ impl Network {
             ));
         }
         Ok(())
-    }
-
-    /// Write network parameters
-    fn write_parameters<W: Write>(&self, writer: &mut W, description: &str) -> io::Result<bool> {
-        self.write_header(writer, self.hash, description)?;
-        write_little_endian_u32(writer, LAYER_STACK_TABLE_HASH)?;
-        write_little_endian_u32(writer, RAW_LAYER_STACKS as u32)?;
-        write_little_endian_u32(writer, self.stored_layer_stacks as u32)?;
-        for f in self.layer_stack_fallback {
-            writer.write_all(&f.to_le_bytes())?;
-        }
-
-        // Write feature transformer.
-        // C++ Detail::write_parameters (network.cpp) emits the component's
-        // hash value before the component itself; read_parameters consumes it again.
-        if let Some(ref transformer) = self.feature_transformer {
-            write_little_endian_u32(writer, FeatureTransformer::get_hash_value())?;
-            if let Err(e) = transformer.write_parameters(writer) {
-                eprintln!("NNUE save error: Feature transformer write failed: {}", e);
-                return Ok(false);
-            }
-        }
-
-        // Write network layers
-        if let Some(ref network) = self.network {
-            for i in 0..self.stored_layer_stacks {
-                write_little_endian_u32(writer, NetworkArchitecture::get_hash_value())?;
-                if let Err(e) = network[i].write_parameters(writer) {
-                    eprintln!("NNUE save error: Network layer {} write failed: {}", i, e);
-                    return Ok(false);
-                }
-            }
-        }
-
-        Ok(true)
-    }
-
-    /// Save network to file
-    pub fn save(&self, filename: Option<String>) -> io::Result<bool> {
-        // `current` is empty until a load succeeds (C++ `!evalFile.current.has_value()`).
-        // Stockcrab embeds no network, so this is the state whenever the file was not found.
-        if self.eval_file.current.is_empty() {
-            let msg = "Failed to export a net. No network file is currently loaded. Please load a network file first.";
-            crate::uci::UciEngine::write_stdout_bytes(format!("{msg}\n").as_bytes());
-            return Ok(false);
-        }
-
-        let actual_filename = if let Some(name) = filename {
-            name
-        } else {
-            if self.eval_file.current != self.eval_file.default_name {
-                let msg = "Failed to export a net. A non-embedded net can only be saved if the filename is specified";
-                crate::uci::UciEngine::write_stdout_bytes(format!("{msg}\n").as_bytes());
-                return Ok(false);
-            }
-            self.eval_file.default_name.clone()
-        };
-
-        // C++ opens the stream unchecked and reports any failure only through `save`'s boolean
-        // result, so I/O errors fold into the same "Failed to export a net" path.
-        let saved = File::create(&actual_filename).is_ok_and(|file| {
-            let mut writer = BufWriter::new(file);
-            // Surface a failure of the final buffered write instead of dropping it with the
-            // writer.
-            matches!(
-                self.write_parameters(&mut writer, &self.eval_file.net_description),
-                Ok(true)
-            ) && writer.flush().is_ok()
-        });
-
-        let msg = if saved {
-            format!("Network saved successfully to {}", actual_filename)
-        } else {
-            "Failed to export a net".to_string()
-        };
-
-        crate::uci::UciEngine::write_stdout_bytes(format!("{msg}\n").as_bytes());
-        Ok(saved)
     }
 
     /// Verify the network is loaded, reporting through `f`.
@@ -1239,12 +1136,9 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_little_endian_i16_roundtrip() {
+    fn test_read_little_endian_i16() {
         let values: Vec<i16> = (-5000..5000).map(|v| (v * 7) as i16).collect();
-        let mut buffer = Vec::new();
-        write_little_endian_i16(&mut buffer, &values).unwrap();
-        assert_eq!(buffer.len(), values.len() * 2);
-        assert_eq!(&buffer[..2], &values[0].to_le_bytes());
+        let mut buffer: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
 
         let mut read_values = vec![0i16; values.len()];
         read_little_endian_i16(&mut Cursor::new(buffer.clone()), &mut read_values).unwrap();
@@ -1267,21 +1161,25 @@ mod tests {
     }
 
     #[test]
-    fn test_network_header_roundtrip() {
+    fn test_network_header_skips_the_description() {
         let network = Network::new();
+        let description = b"Test Network";
         let mut buffer = Vec::new();
+        for v in [VERSION, 0x12345678, description.len() as u32] {
+            buffer.extend_from_slice(&v.to_le_bytes());
+        }
+        buffer.extend_from_slice(description);
+        buffer.push(0xAB);
 
-        // Write header
-        network
-            .write_header(&mut buffer, 0x12345678, "Test Network")
-            .unwrap();
+        let mut cursor = Cursor::new(&buffer);
+        assert_eq!(network.read_header(&mut cursor).unwrap(), 0x12345678);
+        assert_eq!(cursor.position() as usize, buffer.len() - 1);
 
-        // Read header back
-        let mut cursor = Cursor::new(buffer);
-        let (hash, description) = network.read_header(&mut cursor).unwrap();
-
-        assert_eq!(hash, 0x12345678);
-        assert_eq!(description, "Test Network");
+        // A description cut short is an error, as is another version.
+        let truncated = &buffer[..buffer.len() - 2];
+        assert!(network.read_header(&mut Cursor::new(truncated)).is_err());
+        buffer[0] ^= 1;
+        assert!(network.read_header(&mut Cursor::new(&buffer)).is_err());
     }
 
     #[test]
@@ -1289,15 +1187,18 @@ mod tests {
         const STORED: usize = 3;
         let mut network = Network::new();
         network.stored_layer_stacks = STORED;
+        // Each stack is its hash and then the i32 biases and i8 weights (over the input padded
+        // to 32) of the three affine layers, all zero here.
+        const fn affine(inputs: usize, outputs: usize) -> usize {
+            outputs * 4 + outputs * super::super::nnue_architecture::ceil_to_multiple(inputs, 32)
+        }
+        use super::super::nnue_architecture::{L2, L3};
+        let stack_size = 4 + affine(L1, L2) + affine(L2 * 2, L3) + affine(L2 * 2 + L3 * 2, 1);
         let mut serialized = Vec::new();
         for _ in 0..STORED {
-            write_little_endian_u32(&mut serialized, NetworkArchitecture::get_hash_value())
-                .unwrap();
-            NetworkArchitecture::default()
-                .write_parameters(&mut serialized)
-                .unwrap();
+            serialized.extend_from_slice(&NetworkArchitecture::get_hash_value().to_le_bytes());
+            serialized.resize(serialized.len() + stack_size - 4, 0);
         }
-        let stack_size = serialized.len() / STORED;
         network.read_layers(&mut Cursor::new(&serialized)).unwrap();
         for i in 0..STORED {
             serialized[i * stack_size] ^= 1;
@@ -1317,12 +1218,12 @@ mod tests {
         assert!(network.read_layers(&mut Cursor::new(&serialized)).is_err());
     }
 
-    /// Serialize a layer-stack table as C++ `write_parameters` does.
+    /// Serialize a layer-stack table as the network file stores it.
     fn layer_stack_table(stored: u32, fallback: &[u16; RAW_LAYER_STACKS]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        write_little_endian_u32(&mut bytes, LAYER_STACK_TABLE_HASH).unwrap();
-        write_little_endian_u32(&mut bytes, RAW_LAYER_STACKS as u32).unwrap();
-        write_little_endian_u32(&mut bytes, stored).unwrap();
+        for v in [LAYER_STACK_TABLE_HASH, RAW_LAYER_STACKS as u32, stored] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
         for f in fallback {
             bytes.extend_from_slice(&f.to_le_bytes());
         }
@@ -1352,12 +1253,6 @@ mod tests {
                 "configuration {s}"
             );
         }
-
-        // Round trip through the writer's table layout.
-        let mut written = Vec::new();
-        network.write_parameters(&mut written, "").unwrap();
-        let header_len = 12;
-        assert_eq!(&written[header_len..header_len + table.len()], &table[..]);
 
         let rejects = |stored: u32, fallback: &[u16; RAW_LAYER_STACKS]| {
             let table = layer_stack_table(stored, fallback);

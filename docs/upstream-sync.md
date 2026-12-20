@@ -2,8 +2,49 @@
 
 The canonical Stockfish revision, network filename, full network checksum, and
 bench node count are pinned together in [`config/upstream.env`](../config/upstream.env).
-The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-6abd563d6cfa.nnue)
+The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-f12a5c2e781c.nnue)
 through `scripts/fetch-net.sh`.
+
+## 2026-12-20 — `feb944e2` to `a7af0dc9`
+
+The depth-13 bench at Hash 16 and Threads 1 matches C++ at 2,253,975 nodes and
+all 639 normalized search records. Random standard and Chess960 positions and
+the 3-4-5 piece tablebase comparisons, with `Syzygy50MoveRule` on and off, also
+match. Evaluation, search, and Syzygy expectations were regenerated from C++.
+`AUTHORS` now also lists the two contributors added by `81c86513` and `d1579d70`.
+
+| Upstream commit | Rust treatment |
+|---|---|
+| `88fe5abc` | Rank up to 32 qualifying moves at once in the partial insertion sort when the AVX-512 sorter is unavailable. |
+| `2c245709` | C++ correction history alias cleanup; the Rust tables already have these names. |
+| `fb49a3cb` | Comments on the sparse layer's split accumulators. |
+| `288f52c7` | No change: the Rust history prefetches already run after the move, with the child's side to move. |
+| `bd7666cf` and `99b07a08` | Seek a mate when the root is a decisive tablebase position. |
+| `5266764b` and `990f6b28` | `export_net` writes only an embedded network, so the network writers and the unused network description are removed. |
+| `702af649` | Index Syzygy table buckets without the lowest key bit, and check at compile time that every material key fits. |
+| `71f1a50c` | Apply the packus and widening weight permutations as one order at load. |
+| `dfdff79e` | Pin `nn-f12a5c2e781c.nnue` and its full SHA-256. |
+| `db13f963` | Use a zero static evaluation difference unless both evaluations are known. |
+| `4c7d9f26` | C++ style cleanup. |
+| `1fc0bfe2` | Read the TT move and value without a hit check (a miss leaves them empty) and simplify the PV flags. |
+| `84eda064` | Keep `PP_3Wide::make_index` only as a test reference. |
+| `666af41f` | Skip the MultiPV tablebase ordering after a stopped search. |
+| `217b9466` and `5ba75d65` | C++ shared memory cleanups with no Rust counterpart. |
+| `e3eb4662` | C++ build targets; no change. |
+| `42688830` | Reject `NumaPolicy` CPU indices that do not exist on the system. |
+| `7021e3fc` | Remove the followPV condition from internal iterative reductions. |
+| `a5b0d449` | Compute the original time adjustment from milliseconds in nodes-as-time mode. |
+| `5898814f` | End the Syzygy PV extension without DTZ ranking, and check repetitions rather than draws when `Syzygy50MoveRule` is off. |
+| `58531ebd` | Collapse the shared network memory into huge pages before writing it. |
+| `c1dc534f` | Declare the per-move search variables inside the move loops. |
+| `e0d8682a` | Split out the tablebase probe helpers, the aspiration window loop, and the root move updates. |
+| `84420a41` | Route quiet moves with a displacement map on AVX-512 ICL builds. |
+| `fc004657` | Clamp the squared ReLU input to 16 bits. The other kernels are for targets without SSE2 or NEON, which Stockcrab does not build for. |
+| `4931c71d` | Share the fail-high handling of search and qsearch, and store the qsearch stand-pat entry without a bound. |
+| `fe7fd5b1` | Compute threat updates in ray space on AVX-512 ICL builds, in the new `geometry` module. |
+| `a7af0dc9` | Read the affine layer weights in bulk. |
+| `22586d22`, `64e2b0ce` and `97824b17` | C++ UCI test harness changes. |
+| `69777bf7`, `08e3ce59`, `a44bf268`, `e48c7040`, `a8d7774c`, `80c02495`, `24e2040f`, `ccb6fc89` and `c256bd08` | C++ CI changes. |
 
 ## 2026-12-12 — `96b1f64e` to `feb944e2`
 

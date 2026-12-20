@@ -2588,11 +2588,7 @@ mod tests {
         }
         assert_eq!(sse2_acc, want_after_threats);
         // The other kernels read the rows in the load-time (widening pair) order.
-        FeatureTransformer::permute_widening_pairs(
-            &mut ft.weights,
-            &mut ft.threat_and_pp_weights,
-            false,
-        );
+        FeatureTransformer::permute_widening_pairs(&mut ft.weights, &mut ft.threat_and_pp_weights);
         apply_psq_features::<1>(&mut got_acc, &psq_indices, &ft.weights);
         assert_eq!(got_acc, want_acc);
         apply_threat_features::<-1>(&mut got_acc, &threat_indices, &ft);

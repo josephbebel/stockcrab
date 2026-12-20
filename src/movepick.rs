@@ -70,6 +70,20 @@ mod avx512_move_sorter {
             }
         }
 
+        /// C++ `MoveSorter{values, moves}`: a sorter holding already sorted lanes.
+        #[cfg(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        ))]
+        #[inline(always)]
+        pub unsafe fn from_parts(sorted_values: __m512i, sorted_moves: __m512i) -> Self {
+            Self {
+                sorted_values,
+                sorted_moves,
+            }
+        }
+
         #[inline(always)]
         pub unsafe fn insert(&mut self, m: ExtMove) {
             debug_assert_ne!(m.value, i32::MIN);
@@ -115,6 +129,311 @@ mod avx512_move_sorter {
                 count,
                 _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31),
             );
+        }
+    }
+}
+
+// C++ `USE_AVX512ICL` quiet routing: VBMI (`vpermb`) and VBMI2 (`vpexpandb`), plus the
+// AVX-512 sorter above for the final writes.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512dq",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+))]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod quiet_router {
+    use super::ExtMove;
+    use super::avx512_move_sorter::MoveSorter;
+    use core::arch::x86_64::*;
+
+    //           Original scored ExtMove array
+    //                         |
+    //               Load and deinterleave
+    //                         |
+    //          +--------------+--------------+
+    //          |                             |
+    //   Original moves                Original scores
+    //          |                             |
+    //          |                   Compare against limit
+    //          |                             |
+    //          |                 +-----------+-----------+
+    //          |                 |                       |
+    //          |           Selection mask           Encode keys
+    //          |                 |                 64 * score - i
+    //          |                 |                       |
+    //          |           Expand indices          Compress keys
+    //          |                 |                       |
+    //          |           Six parallel            Bitonic sort
+    //          |           compositions             and merges
+    //          |                 |                       |
+    //          |           Suffix indices          Prefix indices
+    //          |                 |                       |
+    //          |                 +-----------+-----------+
+    //          |                             |
+    //          |                    Final permutation
+    //          |                             |
+    //          +----------------+------------+
+    //                           |
+    //               Permute moves and scores
+    //                           |
+    //                  Reinterleave records
+    //                           |
+    //                 Original array updated
+
+    /// `_MM_PERM_CDAB`: swap neighbouring elements (or 128-bit lanes).
+    const CDAB: i32 = 0xB1;
+    /// `_MM_PERM_BADC`: swap neighbouring pairs of elements (or 128-bit lanes).
+    const BADC: i32 = 0x4E;
+
+    /// Lanes that keep the larger key in a merge step of the bitonic network.
+    const fn maxima(length: usize, step: usize) -> u16 {
+        let mut mask = 0u16;
+        let mut i = 0;
+        while i < 16 {
+            if (i & length != 0) == (i & step != 0) {
+                mask |= 1 << i;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// One step of C++ `merge_quiet_keys<Length, Step>`; `SHUFFLE` pairs each lane with the one
+    /// `STEP` away.
+    #[inline(always)]
+    unsafe fn merge_step<const STEP: usize, const SHUFFLE: i32>(
+        x: __m512i,
+        length: usize,
+    ) -> __m512i {
+        let y = if STEP < 4 {
+            _mm512_shuffle_epi32::<SHUFFLE>(x)
+        } else {
+            _mm512_shuffle_i32x4::<SHUFFLE>(x, x)
+        };
+        _mm512_mask_max_epi32(_mm512_min_epi32(x, y), maxima(length, STEP), x, y)
+    }
+
+    /// C++ `merge_quiet_keys<Length>`: the steps `Length / 2, ..., 1`.
+    #[inline(always)]
+    unsafe fn merge_quiet_keys<const LENGTH: usize>(mut x: __m512i) -> __m512i {
+        if LENGTH > 8 {
+            x = merge_step::<8, BADC>(x, LENGTH);
+        }
+        if LENGTH > 4 {
+            x = merge_step::<4, CDAB>(x, LENGTH);
+        }
+        if LENGTH > 2 {
+            x = merge_step::<2, BADC>(x, LENGTH);
+        }
+        merge_step::<1, CDAB>(x, LENGTH)
+    }
+
+    /// C++ bitboard.h `AllSquares`: the bytes 0..63.
+    #[inline(always)]
+    unsafe fn all_squares() -> __m512i {
+        static BYTES: [u8; 64] = {
+            let mut a = [0u8; 64];
+            let mut i = 0;
+            while i < 64 {
+                a[i] = i as u8;
+                i += 1;
+            }
+            a
+        };
+        _mm512_loadu_si512(BYTES.as_ptr().cast())
+    }
+
+    /// C++ `route_quiets`: move the entries of `dst[..n]` scoring at least `limit` to the front,
+    /// sorted by descending score (stable), and the others behind them, exactly where the
+    /// scalar partial insertion sort leaves them.
+    ///
+    /// # Safety
+    ///
+    /// `dst[..n]` are initialized ExtMoves and `1 < n <= 64`.
+    #[inline(always)]
+    pub unsafe fn route_quiets(dst: *mut ExtMove, n: usize, limit: i32) {
+        const _: () = assert!(core::mem::size_of::<ExtMove>() == 8);
+        debug_assert!(1 < n && n <= 64);
+
+        let mut scores = [_mm512_setzero_si512(); 4];
+        let mut moves = [_mm512_setzero_si512(); 4];
+        let mut keys = [0i32; 64 + 16];
+        let mut selected = 0u64;
+        let mut count = 0usize;
+
+        let all = all_squares();
+        let lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(all));
+        let odd = _mm512_slli_epi32::<1>(lanes);
+        let even = _mm512_add_epi32(odd, _mm512_set1_epi32(1));
+        let mut valid: u64 = if n == 64 { !0 } else { (1u64 << n) - 1 };
+
+        for i in (0..n).step_by(16) {
+            // The masked loads touch only `dst[i..n]`. Each record's move dword includes the
+            // padding after `mv`; it is carried along and stored back into the same padding.
+            let lo = _mm512_maskz_loadu_epi64(valid as __mmask8, dst.add(i).cast());
+            let hi = if n > i + 8 {
+                _mm512_maskz_loadu_epi64((valid >> 8) as __mmask8, dst.add(i + 8).cast())
+            } else {
+                _mm512_setzero_si512()
+            };
+            moves[i / 16] = _mm512_permutex2var_epi32(lo, odd, hi);
+            let v = _mm512_permutex2var_epi32(lo, even, hi);
+            let keep =
+                _mm512_mask_cmpge_epi32_mask(valid as __mmask16, v, _mm512_set1_epi32(limit));
+            valid >>= 16;
+            scores[i / 16] = v;
+            selected |= u64::from(keep) << i;
+
+            // The maximum possible quiet move score is 624000 thus every key fits
+            // in the 32-bit range (64 * 624000 + 63 ~= 40M).
+            let index = _mm512_add_epi32(lanes, _mm512_set1_epi32(i as i32));
+            let key = _mm512_sub_epi32(_mm512_slli_epi32::<6>(v), index);
+            // count <= i, so the 16 stored lanes stay within `keys`.
+            _mm512_storeu_si512(
+                keys.as_mut_ptr().add(count).cast(),
+                _mm512_maskz_compress_epi32(keep, key),
+            );
+            count += keep.count_ones() as usize;
+        }
+        _mm512_storeu_si512(
+            keys.as_mut_ptr().add(count).cast(),
+            _mm512_set1_epi32(i32::MIN),
+        );
+
+        // Suffix: Compute destinations of the moves that have a score below limit
+        let mut source = _mm512_mask_expand_epi8(all, selected, all);
+        for _ in 0..6 {
+            source = _mm512_permutexvar_epi8(source, source);
+        }
+
+        let unused = _mm512_set1_epi32(i32::MIN);
+        let reverse = _mm512_sub_epi32(_mm512_set1_epi32(15), lanes);
+        let mut sorted = [unused; 4];
+
+        // Prefix: Sort the keys with a bitonic network
+        for i in (0..count).step_by(16) {
+            let mut first = merge_quiet_keys::<16>(merge_quiet_keys::<8>(merge_quiet_keys::<4>(
+                merge_quiet_keys::<2>(_mm512_loadu_si512(keys.as_ptr().add(i).cast())),
+            )));
+
+            for j in (1..=i / 16).rev() {
+                let last = _mm512_permutexvar_epi32(reverse, first);
+                let prev = sorted[j - 1];
+                sorted[j] = merge_quiet_keys::<16>(_mm512_min_epi32(prev, last));
+                first = merge_quiet_keys::<16>(_mm512_max_epi32(prev, last));
+            }
+            sorted[0] = first;
+        }
+
+        // Combine the prefix and suffix
+        for i in (0..n).step_by(16) {
+            let suffix = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(source));
+            source = _mm512_shuffle_i32x4::<0b00_11_10_01>(source, source);
+            let prefix = sorted[i / 16];
+            let slots = _mm512_mask_sub_epi32(
+                suffix,
+                _mm512_cmpgt_epi32_mask(prefix, unused),
+                _mm512_setzero_si512(),
+                prefix,
+            );
+
+            let gather = |table: &[__m512i; 4]| {
+                let mut result = _mm512_permutex2var_epi32(table[0], slots, table[1]);
+                if n > 32 {
+                    let high = _mm512_permutex2var_epi32(table[2], slots, table[3]);
+                    result = _mm512_mask_mov_epi32(
+                        result,
+                        _mm512_test_epi32_mask(slots, _mm512_set1_epi32(32)),
+                        high,
+                    );
+                }
+                result
+            };
+
+            MoveSorter::from_parts(gather(&scores), gather(&moves))
+                .write_sorted(dst.add(i), (n - i).min(16));
+        }
+    }
+}
+
+// Builds without the AVX-512 sorter (C++: gcc and clang with SSE2 or NEON) rank the moves at or
+// above the limit instead of inserting them one by one. The rank compares are plain fixed-size
+// loops, which LLVM turns into vector compares.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512dq"
+    ))
+))]
+mod ranking_move_sorter {
+    use super::ExtMove;
+    use core::mem::MaybeUninit;
+
+    pub struct MoveSorter {
+        pub values: [i32; Self::MAX_ELEMENTS],
+        pub moves: [MaybeUninit<ExtMove>; Self::MAX_ELEMENTS],
+    }
+
+    impl MoveSorter {
+        pub const MAX_ELEMENTS: usize = 32;
+
+        #[inline(always)]
+        pub fn new() -> Self {
+            Self {
+                values: [i32::MIN; Self::MAX_ELEMENTS],
+                moves: [MaybeUninit::uninit(); Self::MAX_ELEMENTS],
+            }
+        }
+
+        /// Write each of the first `n` moves to the position given by its rank: the number of
+        /// moves with a greater value, or an equal one earlier, so ties keep their order.
+        ///
+        /// # Safety
+        ///
+        /// `dst` is valid for `n` writes, the first `n` moves are initialised and the values
+        /// from `n` to `N` are `i32::MIN`.
+        #[inline(always)]
+        unsafe fn write_ranked<const N: usize>(&self, dst: *mut ExtMove, n: usize) {
+            let vals: &[i32; N] = self.values.first_chunk().expect("N <= MAX_ELEMENTS");
+            for i in 0..n {
+                let v = self.values[i];
+                debug_assert!(v > i32::MIN);
+                let mut rank = 0;
+                for (j, &w) in vals.iter().enumerate() {
+                    rank += (w > v - (j < i) as i32) as usize;
+                }
+                // SAFETY: the ranks of the first `n` moves are a permutation of 0..n, as every
+                // other value is `i32::MIN`; the moves are initialised (caller's contract).
+                unsafe { dst.add(rank).write(self.moves[i].assume_init()) };
+            }
+        }
+
+        /// # Safety
+        ///
+        /// `dst` is valid for `count` writes and the first `count` moves are initialised.
+        #[inline(always)]
+        pub unsafe fn write_sorted(&mut self, dst: *mut ExtMove, count: usize) {
+            debug_assert!(count <= Self::MAX_ELEMENTS);
+
+            if count < Self::MAX_ELEMENTS {
+                self.values[count] = i32::MIN;
+            }
+
+            // SAFETY: forwarded from the caller; the values from `count` on are `i32::MIN`.
+            unsafe {
+                if count <= 8 {
+                    self.write_ranked::<8>(dst, count);
+                } else if count <= 16 {
+                    self.write_ranked::<16>(dst, count);
+                } else {
+                    self.write_ranked::<32>(dst, count);
+                }
+            }
         }
     }
 }
@@ -742,6 +1061,27 @@ impl<'a> MovePicker<'a> {
             return;
         }
 
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512dq",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        ))]
+        if limit != i32::MIN && end - begin <= 64 {
+            // SAFETY: the ICL feature set is guaranteed by the cfg gate (compile time), and
+            // indices begin..end (2 to 64 of them) have been initialized by scoring functions.
+            unsafe {
+                quiet_router::route_quiets(
+                    self.moves.as_mut_ptr().add(begin).cast(),
+                    end - begin,
+                    limit,
+                );
+            }
+            return;
+        }
+
         let mut sorted_end = begin;
         let mut p = begin;
 
@@ -776,6 +1116,40 @@ impl<'a> MovePicker<'a> {
                     sorted_end - begin,
                 );
             }
+        }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512dq"
+            ))
+        ))]
+        {
+            let mut sorter = ranking_move_sorter::MoveSorter::new();
+            let mut count = 0;
+            while p < end && count < ranking_move_sorter::MoveSorter::MAX_ELEMENTS {
+                // SAFETY: indices begin..end have been initialized by scoring functions and are
+                // below MOVE_LIST_CAPACITY, and begin + count <= p.
+                unsafe {
+                    let em = self.get_move(p);
+                    let keep = em.value >= limit;
+
+                    sorter.values[count] = em.value;
+                    sorter.moves[count].write(em);
+
+                    let src = if keep { begin + count } else { p };
+                    self.set_move(p, self.get_move(src));
+                    count += keep as usize;
+                }
+                p += 1;
+            }
+            // SAFETY: the first `count` sorter moves were written above, and begin + count <= end
+            // slots follow `begin`.
+            unsafe {
+                sorter.write_sorted(self.moves.as_mut_ptr().add(begin).cast(), count);
+            }
+            sorted_end += count;
         }
 
         while p < end {
@@ -1096,6 +1470,68 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "Should generate at least one capture");
+    }
+
+    /// Every build's partial insertion sort (including the AVX-512 ICL quiet router) leaves
+    /// the whole list, the unsorted tail included, exactly as the scalar C++ loop does.
+    #[test]
+    fn partial_sort_matches_the_scalar_loop() {
+        fn scalar(list: &mut [ExtMove], limit: i32) {
+            let mut sorted_end = 0;
+            for p in 0..list.len() {
+                if list[p].value >= limit {
+                    let tmp = list[p];
+                    list[p] = list[sorted_end];
+                    let mut q = sorted_end;
+                    sorted_end += 1;
+                    while q > 0 && list[q - 1].value < tmp.value {
+                        list[q] = list[q - 1];
+                        q -= 1;
+                    }
+                    list[q] = tmp;
+                }
+            }
+        }
+
+        let pos = Position::default();
+        let capture_history = new_capture_piece_to_history();
+        // SAFETY: the position and history outlive the picker.
+        let mut picker =
+            unsafe { MovePicker::new_probcut(&pos, Move::none(), 0, capture_history.as_ref()) };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for round in 0..20_000 {
+            let n = 2 + rand(80) as usize;
+            // Narrow value ranges give many ties, wide ones the full quiet score range.
+            let (span, offset) = if round % 2 == 0 {
+                (16, 8)
+            } else {
+                (700_000, 76_000)
+            };
+            let limit = rand(span) as i32 - offset;
+            let mut expected: Vec<ExtMove> = (0..n)
+                .map(|i| ExtMove::with_value(Move::new(i as u16 + 1), rand(span) as i32 - offset))
+                .collect();
+            for (i, em) in expected.iter().enumerate() {
+                picker.moves[i].write(*em);
+            }
+            scalar(&mut expected, limit);
+            picker.partial_insertion_sort(0, n, limit);
+            for (i, want) in expected.iter().enumerate() {
+                // SAFETY: entries 0..n were initialized above.
+                let got = unsafe { picker.get_move(i) };
+                assert_eq!(
+                    (got.mv, got.value),
+                    (want.mv, want.value),
+                    "n={n} limit={limit} index={i}"
+                );
+            }
+        }
     }
 
     #[test]

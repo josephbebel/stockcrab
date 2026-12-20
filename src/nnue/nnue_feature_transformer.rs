@@ -24,9 +24,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use super::layers::NnzInfo;
-use super::network::{
-    read_little_endian_i8, read_little_endian_i16, write_little_endian_i8, write_little_endian_i16,
-};
+use super::network::{read_little_endian_i8, read_little_endian_i16};
 use super::nnue_accumulator::{AccumulatorCaches, AccumulatorStack};
 use super::nnue_architecture::{L1, PSQFeatureSet, PairFeatureSet, ThreatFeatureSet};
 use super::nnue_common::{
@@ -35,7 +33,7 @@ use super::nnue_common::{
 use crate::position::Position;
 use bytemuck::Pod;
 use core::mem::MaybeUninit;
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// Maximum clipped feature transformer output value.
 /// C++ nnue_common.h: `constexpr int FtMaxVal = 255;`
@@ -153,7 +151,7 @@ impl FeatureTransformer {
         h = (h ^ cfg!(target_feature = "avx2") as u64).wrapping_mul(PRIME);
         h = (h ^ cfg!(target_feature = "avx512bw") as u64).wrapping_mul(PRIME);
         // The widening pair order depends on the CPU, not only on the build.
-        for &o in Self::widening_pair_orders().map_or(&[][..], |(order, _)| order) {
+        for &o in Self::widening_pair_orders().unwrap_or_default() {
             h = (h ^ ((o as u64 + 1) << 8)).wrapping_mul(PRIME);
         }
         h
@@ -345,43 +343,14 @@ impl FeatureTransformer {
         // Permute weights for SIMD (C++ `permute_weights()`). The i8 PSQ and threat
         // weights use block size 8, not 16, and the threats are permuted as one
         // concatenated array (C++ `permute<8>(threatAndPpWeights, ...)`).
-        let order = Self::packus_order();
-        Self::permute_data(biases, order);
+        Self::permute_data(biases, Self::packus_order());
+
+        // With the paired widening add the unpack step is the inverse of the packus
+        // step, so the weights usually need no permutation at all. The widening order
+        // follows the CPU here rather than the build, so the two are composed instead.
+        let order = Self::weight_order();
         Self::permute_data_block8(weights, order);
         Self::permute_data_block8(threat_and_pp_weights, order);
-
-        Self::permute_widening_pairs(weights, threat_and_pp_weights, false);
-
-        Ok(())
-    }
-
-    /// Write network parameters.
-    /// SFNNv18: little-endian i16 biases, i8 threat weights, i8 pawn-pair weights and
-    /// i8 PSQ weights.
-    pub fn write_parameters<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        // SFNNv18 format (matching C++ write order):
-        // 1. biases        (little-endian i16)
-        // 2. threatWeights (raw little-endian i8)
-        // 3. ppWeights     (raw little-endian i8)
-        // 4. weights       (raw little-endian i8, PSQ only)
-
-        let mut temp_biases = self.biases.clone();
-        let mut temp_weights = self.weights.clone();
-        let mut temp_threat_and_pp_weights = self.threat_and_pp_weights.clone();
-
-        Self::unpermute_weights_static_with_threats(
-            &mut temp_biases,
-            &mut temp_weights,
-            &mut temp_threat_and_pp_weights,
-        );
-
-        let (temp_threat_weights, temp_pp_weights) =
-            temp_threat_and_pp_weights.split_at(Self::THREAT_WEIGHTS_LEN);
-
-        write_little_endian_i16(writer, &temp_biases)?;
-        write_little_endian_i8(writer, temp_threat_weights)?;
-        write_little_endian_i8(writer, temp_pp_weights)?;
-        write_little_endian_i8(writer, &temp_weights)?;
 
         Ok(())
     }
@@ -1189,17 +1158,6 @@ impl FeatureTransformer {
         order
     }
 
-    /// C++ `invert_permutation`.
-    const fn invert_permutation<const N: usize>(order: [usize; N]) -> [usize; N] {
-        let mut inverse = [0; N];
-        let mut i = 0;
-        while i < N {
-            inverse[order[i]] = i;
-            i += 1;
-        }
-        inverse
-    }
-
     /// The int8 weight rows are consumed one full vector register (`size_of::<vec_t>()`
     /// bytes) at a time: unpack{lo,hi}_epi8 interleave the bytes of two rows and
     /// maddubs against a vector of ones sums each pair into an int16 lane. Both
@@ -1209,57 +1167,53 @@ impl FeatureTransformer {
     /// time makes the two output registers hold consecutive accumulator lanes, so
     /// the accumulator layout is unchanged.
     ///
-    /// Returns `(WideningPairOrder, InverseWideningPairOrder)`, or `None` when rows are read in
-    /// file order. C++ fixes the vector width at compile time (`USE_PAIRED_WIDENING_ADD`); the
+    /// Returns the C++ `WideningPairOrder`, or `None` when rows are read in file order. C++ fixes the vector width at compile time (`USE_PAIRED_WIDENING_ADD`); the
     /// Rust accumulator kernels are chosen at run time (AVX-512, then AVX2, then scalar, see
     /// `nnue_accumulator.rs`), so the order follows the same detection. Every x86 kernel that
     /// reads the rows widens them with the unpacks, so it matches this order.
-    pub(crate) fn widening_pair_orders() -> Option<(&'static [usize], &'static [usize])> {
+    pub(crate) fn widening_pair_orders() -> Option<&'static [usize]> {
         #[cfg(target_arch = "x86_64")]
         {
             const ORDER_512: [usize; 8] = FeatureTransformer::widening_pair_order::<8>();
-            const INVERSE_512: [usize; 8] = FeatureTransformer::invert_permutation(ORDER_512);
             const ORDER_256: [usize; 4] = FeatureTransformer::widening_pair_order::<4>();
-            const INVERSE_256: [usize; 4] = FeatureTransformer::invert_permutation(ORDER_256);
             if std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")
             {
-                return Some((&ORDER_512, &INVERSE_512));
+                return Some(&ORDER_512);
             }
             if std::arch::is_x86_feature_detected!("avx2") {
-                return Some((&ORDER_256, &INVERSE_256));
+                return Some(&ORDER_256);
             }
         }
         None
     }
 
-    /// Apply the [`Self::widening_pair_orders`] permutation (`inverse` undoes it) to the i8
-    /// PSQ and threat weight rows.
+    /// The order of the 8-byte blocks of every 64-byte chunk of the i8 PSQ and threat weight
+    /// rows: the packus order followed by the widening pair order. The two cancel whenever the
+    /// build's vector width is the CPU's, which leaves the identity.
+    fn weight_order() -> [usize; 8] {
+        let packus = Self::packus_order();
+        let mut order = packus;
+        if let Some(widening) = Self::widening_pair_orders() {
+            let n = widening.len();
+            for (j, o) in order.iter_mut().enumerate() {
+                *o = packus[j / n * n + widening[j % n]];
+            }
+        }
+        order
+    }
+
+    /// Apply the [`Self::widening_pair_orders`] permutation to the i8 PSQ and threat weight
+    /// rows, as loading does for rows in file order.
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) fn permute_widening_pairs(
         weights: &mut [WeightType],
         threat_and_pp_weights: &mut [ThreatWeightType],
-        inverse: bool,
     ) {
-        if let Some((order, inverse_order)) = Self::widening_pair_orders() {
-            let order = if inverse { inverse_order } else { order };
+        if let Some(order) = Self::widening_pair_orders() {
             Self::permute_data_with_block_size(weights, order, 8);
             Self::permute_data_with_block_size(threat_and_pp_weights, order, 8);
         }
-    }
-
-    /// Unpermute weights including the concatenated threat + pawn-pair weights
-    fn unpermute_weights_static_with_threats(
-        biases: &mut [BiasType],
-        weights: &mut [WeightType],
-        threat_and_pp_weights: &mut [ThreatWeightType],
-    ) {
-        Self::permute_widening_pairs(weights, threat_and_pp_weights, true);
-
-        let order = Self::packus_order();
-        let inverse = Self::invert_permutation(order);
-        Self::permute_data(biases, inverse);
-        Self::permute_data_block8(weights, inverse);
-        Self::permute_data_block8(threat_and_pp_weights, inverse);
     }
 }
 

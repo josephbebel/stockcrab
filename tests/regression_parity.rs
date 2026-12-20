@@ -960,19 +960,19 @@ fn nnue_incremental_matches_full_refresh_at_depth() {
 /// which the incremental-vs-refresh test above cannot see; every target runs
 /// them against whichever kernel it compiles.
 /// Re-derived whenever the default network changes; these are for
-/// `nn-6abd563d6cfa.nnue` (upstream feb944e2, SFNNv20).
+/// `nn-f12a5c2e781c.nnue` (upstream a7af0dc9, SFNNv20).
 const NNUE_GOLDEN: &[(&str, Value)] = &[
-    (START_FEN, 206),
-    (KIWIPETE_FEN, -561),
-    ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11", 14),
-    ("8/1p3pp1/7p/5P1P/2k3P1/8/2K2P2/8 w - - 0 1", 131),
+    (START_FEN, 218),
+    (KIWIPETE_FEN, -405),
+    ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11", 25),
+    ("8/1p3pp1/7p/5P1P/2k3P1/8/2K2P2/8 w - - 0 1", -414),
     (
         "k7/2n1n3/1nbNbn2/2NbRBn1/1nbRQR2/2NBRBN1/3N1N2/7K w - - 0 1",
-        4419,
+        5347,
     ),
     (
         "4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19",
-        -120,
+        -174,
     ),
 ];
 
@@ -1553,7 +1553,7 @@ fn multipv_aborted_line_falls_back_to_its_exact_previous_score() {
         rm.previous_pv = previous_pv.clone();
     }
 
-    worker.guard_aborted_multi_pv_line(1, 3);
+    stockcrab::search::recover_aborted_multipv(&mut worker.root_moves, 1, 3);
 
     let rm = &worker.root_moves[1];
     assert_eq!(
@@ -1579,7 +1579,7 @@ fn multipv_aborted_line_is_capped_to_the_loss_above_it() {
         Move::from_to(Square::SQ_D7, Square::SQ_D5),
     ];
 
-    worker.guard_aborted_multi_pv_line(1, 3);
+    stockcrab::search::recover_aborted_multipv(&mut worker.root_moves, 1, 3);
 
     let rm = &worker.root_moves[1];
     assert_eq!(
@@ -1603,7 +1603,7 @@ fn multipv_guard_leaves_ordinary_lines_alone() {
     worker.root_moves[1].score = 50;
     worker.root_moves[1].uci_score = 50;
 
-    worker.guard_aborted_multi_pv_line(1, 3);
+    stockcrab::search::recover_aborted_multipv(&mut worker.root_moves, 1, 3);
 
     assert_eq!(worker.root_moves[1].score, 50);
     assert!(!worker.root_moves[1].is_inexact());

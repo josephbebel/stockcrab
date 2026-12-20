@@ -683,16 +683,25 @@ impl SharedMemory {
             // and only the creator reaches this branch. The server thread serves the fd but never
             // touches the mapping, and the init lock (held until return) keeps joiners from
             // attaching before `init` finishes. Any bit pattern is a valid u8.
-            init(unsafe { core::slice::from_raw_parts_mut(region.mapping.ptr, len) });
+            let bytes = unsafe { core::slice::from_raw_parts_mut(region.mapping.ptr, len) };
 
-            // Collapse the initialized mapping into transparent huge pages.
-            // This is best-effort: older kernels simply reject MADV_COLLAPSE.
+            // Collapse into transparent huge pages before writing, to avoid faulting in and
+            // then copying every small page. Empty memory cannot be collapsed, so touch each
+            // huge page first. This is best-effort: older kernels simply reject MADV_COLLAPSE.
             #[cfg(target_os = "linux")]
-            // SAFETY: Same mapping as above; MADV_COLLAPSE is advisory and older kernels reject it
-            // with EINVAL, which is ignored.
-            unsafe {
-                libc::madvise(region.mapping.ptr.cast(), len, MADV_COLLAPSE);
+            {
+                for i in (0..len).step_by(2 * 1024 * 1024) {
+                    bytes[i] = 0;
+                }
+                // SAFETY: Same mapping as above; MADV_COLLAPSE is advisory and older kernels
+                // reject it with EINVAL, which is ignored.
+                unsafe {
+                    libc::madvise(region.mapping.ptr.cast(), len, MADV_COLLAPSE);
+                }
             }
+
+            // Creator is responsible for initialization
+            init(bytes);
         }
 
         Some(region)

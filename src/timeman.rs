@@ -167,7 +167,8 @@ impl TimeManagement {
 
         let (opt_scale, max_scale) = if limits.movestogo == 0 {
             if *original_time_adjust < 0.0 {
-                *original_time_adjust = 0.3272 * (time_left as f64).log10() - 0.4141;
+                *original_time_adjust =
+                    0.3272 * (time_left as f64 / scale_factor as f64).log10() - 0.4141;
             }
             // `opt_scale` is the percentage of the available time to spend on
             // this move; `max_scale` is a multiplier applied to `optimum_time`.

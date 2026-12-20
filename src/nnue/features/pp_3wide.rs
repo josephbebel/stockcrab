@@ -44,6 +44,16 @@ use super::super::nnue_common::{FeatureIndexList, IndexType, ORIENT_TBL};
 ///
 /// Pawn ids are dense over the 48 squares on ranks 2-7, offset by 48 for black.
 #[inline(always)]
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi2",
+        not(test)
+    ),
+    allow(dead_code) // only the scalar path uses it
+)]
 const fn make_pawn_id(color: Color, square: u8) -> IndexType {
     debug_assert!(square >= Square::SQ_A2 as u8 && square <= Square::SQ_H7 as u8);
     48 * (color as IndexType) + square as IndexType - Square::SQ_A2 as IndexType
@@ -81,7 +91,10 @@ impl PP_3Wide {
     ///
     /// `color` is the color of the pawn on `from`, `paired_color` the color of
     /// the pawn on `to`; the pair is unordered, so the two ids are sorted.
-    #[inline(always)]
+    ///
+    /// The engine computes the indices in bulk in `append_indices_impl` (upstream removed this
+    /// function); the tests keep it as their reference.
+    #[cfg(test)]
     pub fn make_index(
         perspective: Color,
         color: Color,
@@ -96,7 +109,7 @@ impl PP_3Wide {
 
     /// [`Self::make_index`] with a precomputed orientation, so callers that emit
     /// many indices for one king square only compute it once.
-    #[inline(always)]
+    #[cfg(test)]
     pub fn make_index_with_orientation(
         perspective: Color,
         color: Color,
@@ -189,6 +202,16 @@ impl PP_3Wide {
 
 /// C++ `pp_idx`: the index of the unordered pair of pawn ids `a` and `b`.
 #[inline(always)]
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi2",
+        not(test)
+    ),
+    allow(dead_code) // only the scalar path uses it
+)]
 const fn pp_idx(a: IndexType, b: IndexType) -> IndexType {
     let hi = if a > b { a } else { b };
     let lo = if a > b { b } else { a };

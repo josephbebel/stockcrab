@@ -30,7 +30,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::nnue::nnue_common::{AlignedVec, IndexType, MAX_SIMD_WIDTH};
-use std::io::{Read, Write};
+use std::io::Read;
 
 // Layer-specific type overrides to match C++ implementation
 // C++ AffineTransform uses: BiasType = OutputType (i32), WeightType = i8
@@ -210,34 +210,17 @@ impl<const IN_DIMS: usize, const OUT_DIMS: usize> AffineTransform<IN_DIMS, OUT_D
     /// Read parameters from stream
     pub fn read_parameters<R: Read>(&mut self, reader: &mut R) -> std::io::Result<()> {
         // Read biases (BiasType = i32, 4 bytes each - matches C++ OutputType)
-        for bias in self.biases.iter_mut() {
-            let mut buf = [0u8; 4];
-            reader.read_exact(&mut buf)?;
-            *bias = i32::from_le_bytes(buf);
+        let mut bias_bytes = vec![0u8; 4 * OUT_DIMS];
+        reader.read_exact(&mut bias_bytes)?;
+        for (bias, bytes) in self.biases.iter_mut().zip(bias_bytes.as_chunks::<4>().0) {
+            *bias = i32::from_le_bytes(*bytes);
         }
 
-        // Read weights (WeightType = i8, 1 byte each - matches C++ implementation)
-        for i in 0..(OUT_DIMS * Self::PADDED_INPUT_DIMENSIONS) {
-            let mut buf = [0u8; 1];
-            reader.read_exact(&mut buf)?;
-            let weight_val = i8::from_le_bytes(buf);
-            self.weights[Self::get_weight_index(i)] = weight_val;
-        }
-
-        Ok(())
-    }
-
-    /// Write parameters to stream
-    pub fn write_parameters<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        // Write biases (i32, 4 bytes each)
-        for &bias in &self.biases {
-            writer.write_all(&bias.to_le_bytes())?;
-        }
-
-        // Write weights with scrambling (i8, 1 byte each)
-        for i in 0..(OUT_DIMS * Self::PADDED_INPUT_DIMENSIONS) {
-            let weight = self.weights[Self::get_weight_index(i)];
-            writer.write_all(&weight.to_le_bytes())?;
+        // Read in bulk, as reading one weight at a time is slow
+        let mut buffer = vec![0u8; OUT_DIMS * Self::PADDED_INPUT_DIMENSIONS];
+        reader.read_exact(&mut buffer)?;
+        for (i, &weight) in buffer.iter().enumerate() {
+            self.weights[Self::get_weight_index(i)] = weight as i8;
         }
 
         Ok(())

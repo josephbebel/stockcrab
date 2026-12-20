@@ -25,7 +25,7 @@
 //! output, and the final output is rescaled so that 1.0 maps to `600` (see
 //! `propagate_impl`).
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 use aligned::{A64, Aligned};
 
@@ -143,16 +143,6 @@ impl NetworkArchitecture {
         self.fc_1.read_parameters(reader)?;
         self.ac_1.read_parameters(reader)?;
         self.fc_2.read_parameters(reader)?;
-        Ok(())
-    }
-
-    /// Write network parameters to stream
-    pub fn write_parameters<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        self.fc_0.write_parameters(writer)?;
-        self.ac_0.write_parameters(writer)?;
-        self.fc_1.write_parameters(writer)?;
-        self.ac_1.write_parameters(writer)?;
-        self.fc_2.write_parameters(writer)?;
         Ok(())
     }
 

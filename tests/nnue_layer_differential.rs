@@ -240,12 +240,6 @@ fn check_affine<const IN: usize, const OUT: usize>(cases: usize, seed: u64) {
             params = gen_params(&mut rng, (case / 8) as u64, IN, OUT);
             let bytes = serialise(&params);
             layer.read_parameters(&mut Cursor::new(&bytes)).unwrap();
-            let mut written = Vec::new();
-            layer.write_parameters(&mut written).unwrap();
-            assert_eq!(
-                written, bytes,
-                "AffineTransform<{IN},{OUT}> parameter round trip"
-            );
         }
         let mut buf = Bytes::new(padded, [0, 4, 8, 12, 32][case % 5]);
         gen_input(&mut rng, case as u64, buf.get_mut(), IN);
@@ -275,12 +269,6 @@ fn check_sparse<const IN: usize, const OUT: usize>(cases: usize, seed: u64) {
             params = gen_params(&mut rng, (case / 8) as u64, IN, OUT);
             let bytes = serialise(&params);
             layer.read_parameters(&mut Cursor::new(&bytes)).unwrap();
-            let mut written = Vec::new();
-            layer.write_parameters(&mut written).unwrap();
-            assert_eq!(
-                written, bytes,
-                "AffineTransformSparseInput<{IN},{OUT}> parameter round trip"
-            );
         }
         let mut buf = Bytes::new(padded, [0, 4, 8, 12, 32][case % 5]);
         gen_input(&mut rng, case as u64, buf.get_mut(), IN);

@@ -42,7 +42,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::nnue::nnue_common::{IndexType, WEIGHT_SCALE_BITS};
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// Clipped ReLU activation: output = clamp(input >> WeightScaleBitsLocal, 0, 127)
 /// Input type: i32, Output type: u8
@@ -81,11 +81,6 @@ impl<const IN_DIMS: usize, const WEIGHT_SCALE_BITS_LOCAL: usize>
 
     /// Read parameters from stream (no parameters for ReLU)
     pub fn read_parameters<R: Read>(&mut self, _reader: &mut R) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    /// Write parameters to stream (no parameters for ReLU)
-    pub fn write_parameters<W: Write>(&self, _writer: &mut W) -> std::io::Result<()> {
         Ok(())
     }
 

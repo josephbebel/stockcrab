@@ -186,13 +186,14 @@ fn six_man_root_extends_the_pv_and_keeps_the_node_count() {
             fen: "5K2/5Q2/4q3/6P1/8/2p3k1/8/8 w - - 0 1",
             options: &[],
             depth: 12,
-            seldepth: "13",
+            seldepth: "15",
             score: "19999",
-            nodes: "7838",
-            tbhits: "530",
-            pv: "f7e6 g3h2 g5g6 h2h1 g6g7 h1g1 g7g8r g1f2 e6f7 f2e1 g8g1 e1e2 f7f4 e2d3 g1g2 c3c2 g2c2 \
-                 d3c2 f4e3 c2b1 e3d2 b1a1 f8e7 a1b1 e7d6 b1a1 d6c5 a1b1 c5b4 b1a1 b4a3 a1b1 d2d1",
-            bestmove: "bestmove f7e6 ponder g3h2",
+            nodes: "8251",
+            tbhits: "635",
+            pv: "f7e6 g3h4 g5g6 h4g3 g6g7 g3f4 g7g8r f4f3 e6g4 f3f2 g4g3 f2e2 g3c3 e2f2 c3d3 f2e1 \
+                 d3e2 e1e2 g8g3 e2f1 g3e3 f1f2 e3e5 f2f3 f8e7 f3g4 e7e6 g4f4 e6f6 f4g4 e5f5 g4h4 f5g5 \
+                 h4h3 g5g6 h3h4 f6f5 h4h3 f5f4 h3h2 f4f3 h2h1 f3f2 h1h2 g6h6",
+            bestmove: "bestmove f7e6 ponder g3h4",
         },
     );
 }
@@ -209,10 +210,10 @@ fn six_man_root_prints_the_extended_pv() {
             depth: 14,
             seldepth: "17",
             score: "19993",
-            nodes: "5252",
-            tbhits: "208",
-            pv: "h2h1q f5h7 h1a1 h8g8 g4f6 g8g7 f6h7 g7g6 a1g1 g6f7 g1a7 f7g8 h7f6 g8f8 a7c5 f8f7 c5c7 \
-                 f7e6 c7f4 e6e7 f6d5 e7d7 f4f6 d7e8 f6e7",
+            nodes: "6429",
+            tbhits: "416",
+            pv: "h2h1q f5h7 h1a1 h8g8 g4f6 g8f7 f6h7 f7g8 h7f6 g8f7 f6d5 f4f3 a1a2 f7f8 d5e7 f8e8 \
+                 a2e6 f3a3 e7g6 e8d8 e6e7",
             bestmove: "bestmove h2h1q ponder f5h7",
         },
     );
@@ -232,13 +233,13 @@ fn probe_limit_below_the_root_man_count_still_extends_the_pv() {
             fen: "8/8/8/8/2k5/8/1pK5/1R1r4 w - - 0 1",
             options: &["name SyzygyProbeLimit value 4"],
             depth: 11,
-            seldepth: "13",
+            seldepth: "16",
             score: "19999",
-            nodes: "2685",
-            tbhits: "225",
-            pv: "b1d1 c4b4 d1d7 b4a4 d7a7 a4b4 c2b2 b4c4 a7d7 c4c5 b2b3 c5c6 d7d1 c6c5 d1d2 c5b5 d2c2 \
-                 b5a5 b3c4 a5b6 c4b4 b6a6 b4c5 a6b7 c5b5 b7a7 b5c6 a7b8 c2a2 b8c8 a2a8",
-            bestmove: "bestmove b1d1 ponder c4b4",
+            nodes: "5579",
+            tbhits: "158",
+            pv: "b1d1 c4c5 c2b2 c5c4 d1d2 c4b4 d2c2 b4a4 c2c4 a4a5 b2a3 a5b5 a3b3 b5a5 c4b4 a5a6 b3a4 \
+                 a6a7 a4a5 a7a8 a5b6 a8b8 b4c4 b8a8 c4c8",
+            bestmove: "bestmove b1d1 ponder c4c5",
         },
     );
 }
@@ -256,7 +257,7 @@ fn pv_extension_that_finds_a_fifty_move_draw_corrects_the_printed_score() {
             depth: 8,
             seldepth: "9",
             score: "0",
-            nodes: "1850",
+            nodes: "1754",
             tbhits: "26",
             pv: "d4e5 g6g7 e3f5 g7g6 d5e6 g6g5 f5e7 g5h6 e5f6 h6h7 e7g6 h7h6 e6g8 h6h5 g6e5 h5h4 g8d5 \
                  h4h5 d5e4 h5h6 e5g4 h6h5 f6f5 h5h4 f5f4 h4h5 e4b1 h5h4 b1g6 h4h3 g4e3 h3h4 e3g2 h4h3 \

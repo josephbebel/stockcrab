@@ -31,16 +31,14 @@ use super::nnue_architecture::LAYER_STACKS;
 
 /// Represents an evaluation file configuration
 ///
-/// Owned strings for the default net name, the selected net name and the net description; the
-/// struct is cloned when passed to the loader.
+/// Owned strings for the default net name and the selected net name; the struct is cloned when
+/// passed to the loader.
 #[derive(Clone, Debug, Default)]
 pub struct EvalFile {
     /// Default net name; see `crate::evaluate::EVAL_FILE_DEFAULT_NAME`
     pub default_name: String,
     /// Selected net name, either via uci option or default
     pub current: String,
-    /// Net description extracted from the net file
-    pub net_description: String,
 }
 
 /// Trace information for NNUE evaluation
@@ -157,7 +155,6 @@ mod tests {
         let file = EvalFile::default();
         assert!(file.default_name.is_empty());
         assert!(file.current.is_empty());
-        assert!(file.net_description.is_empty());
     }
 
     #[test]

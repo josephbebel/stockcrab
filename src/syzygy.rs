@@ -29,6 +29,7 @@ use crate::position::{Position, ScopedMove};
 use crate::search::RootMoves;
 use crate::types::{self, *};
 use crate::ucioption::OptionsMap;
+use crate::zobrist;
 
 use std::fs::File as StdFile;
 
@@ -65,6 +66,8 @@ pub struct Config {
     pub cardinality: i32,
     /// Whether the root position was found in the tables.
     pub root_in_tb: bool,
+    /// Whether the root moves were ranked with DTZ.
+    pub dtz_ranked: bool,
     /// Whether the 50-move rule is taken into account when scoring.
     pub use_rule50: bool,
     /// Minimum remaining search depth (in plies) at which the tables are probed.
@@ -500,8 +503,19 @@ struct TBEntry {
 }
 
 impl TBTables {
-    const SIZE: usize = 1 << 12; // 4K table
-    const OVERFLOW: usize = 1;
+    const SIZE: usize = 1 << 12; // 4K table, indexed by key's 12 lsb above the side to move bit
+    const OVERFLOW: usize = 1; // Number of elements allowed to map to the last bucket
+
+    const MAX_MATERIAL_KEYS: usize = {
+        const TYPES: usize = COLOR_NB * (PieceType::King as usize - PieceType::Pawn as usize);
+        let mut comb = 1;
+        let mut i = 1;
+        while i <= TBPIECES - 2 {
+            comb = comb * (TYPES + TBPIECES - 2 - i + 1) / i;
+            i += 1;
+        }
+        comb - 1
+    };
 
     fn new() -> Self {
         TBTables {
@@ -512,8 +526,72 @@ impl TBTables {
         }
     }
 
+    const fn home_bucket(key: Key) -> usize {
+        (key >> 1) as usize & (Self::SIZE - 1)
+    }
+
+    const fn material_keys_fit() -> bool {
+        const fn count_keys(
+            buckets: &mut [u32; TBTables::SIZE],
+            key: Key,
+            remaining: usize,
+            ty: usize,
+            count: usize,
+        ) {
+            if remaining < TBPIECES - 2 {
+                buckets[TBTables::home_bucket(key)] += 1;
+            }
+            if remaining == 0 {
+                return;
+            }
+
+            const TYPES_PER_COLOR: usize = PieceType::King as usize - PieceType::Pawn as usize;
+            let mut next = ty;
+            while next < COLOR_NB * TYPES_PER_COLOR {
+                let piece = Piece::from(
+                    ((next / TYPES_PER_COLOR) << 3) as u8
+                        + PieceType::Pawn as u8
+                        + (next % TYPES_PER_COLOR) as u8,
+                );
+                let previous = if next == ty { count } else { 0 };
+                count_keys(
+                    buckets,
+                    key ^ zobrist::material(piece, previous),
+                    remaining - 1,
+                    next,
+                    previous + 1,
+                );
+                next += 1;
+            }
+        }
+
+        let mut buckets = [0u32; Self::SIZE];
+        let kings = zobrist::material(Piece::W_King, 0) ^ zobrist::material(Piece::B_King, 0);
+        count_keys(&mut buckets, kings, TBPIECES - 2, 0, 0);
+
+        let mut carry = 0;
+        let mut i = 0;
+        while i < Self::SIZE {
+            // Each bucket keeps one key and passes the rest on.
+            carry = (carry + buckets[i]).saturating_sub(1);
+            i += 1;
+        }
+        carry == 0
+    }
+
     fn insert(&mut self, key: Key, wdl: Arc<LazyTable<0>>, dtz: Arc<LazyTable<1>>) {
-        let home_bucket = (key as usize) & (Self::SIZE - 1);
+        const {
+            assert!(
+                Self::MAX_MATERIAL_KEYS < Self::SIZE,
+                "Syzygy index must have at least one empty bucket"
+            );
+            assert!(
+                Self::material_keys_fit(),
+                "Syzygy material keys overflow the forward scan"
+            );
+        }
+
+        let home_bucket = Self::home_bucket(key);
         let entry = TBEntry { key, wdl, dtz };
 
         // Robin Hood hashing
@@ -534,7 +612,7 @@ impl TBTables {
                 Some(existing) => {
                     // Robin Hood hashing: If we've probed for longer than this element,
                     // insert here and search for a new spot for the other element instead.
-                    let other_home = (existing.key as usize) & (Self::SIZE - 1);
+                    let other_home = Self::home_bucket(existing.key);
                     if other_home > current_home {
                         let old = self.hash_table[bucket].replace(current_entry);
                         current_entry = old.unwrap();
@@ -548,7 +626,7 @@ impl TBTables {
     }
 
     fn get_wdl(&self, key: Key) -> Option<&Arc<LazyTable<0>>> {
-        let bucket = (key as usize) & (Self::SIZE - 1);
+        let bucket = Self::home_bucket(key);
 
         for i in bucket..Self::SIZE + Self::OVERFLOW {
             match &self.hash_table[i] {
@@ -562,7 +640,7 @@ impl TBTables {
     }
 
     fn get_dtz(&self, key: Key) -> Option<&Arc<LazyTable<1>>> {
-        let bucket = (key as usize) & (Self::SIZE - 1);
+        let bucket = Self::home_bucket(key);
 
         for i in bucket..Self::SIZE + Self::OVERFLOW {
             match &self.hash_table[i] {
@@ -2511,7 +2589,7 @@ fn root_probe_with(
         m.tb_rank = r;
 
         m.tb_score = if r >= bound {
-            VALUE_MATE - MAX_PLY - 1
+            VALUE_TB
         } else if r > 0 {
             Value::from(max(3, r - (MAX_DTZ / 2 - 200)) * PAWN_VALUE / 200)
         } else if r == 0 {
@@ -2519,7 +2597,7 @@ fn root_probe_with(
         } else if r > -bound {
             Value::from(min(-3, r + (MAX_DTZ / 2 - 200)) * PAWN_VALUE / 200)
         } else {
-            -VALUE_MATE + MAX_PLY + 1
+            -VALUE_TB
         };
     }
 
@@ -2543,11 +2621,11 @@ fn root_probe_wdl_with(
 ) -> bool {
     const WDL_TO_RANK: [i32; 5] = [-MAX_DTZ, -MAX_DTZ + 101, 0, MAX_DTZ - 101, MAX_DTZ];
     const WDL_TO_VALUE: [Value; 5] = [
-        -VALUE_MATE + MAX_PLY + 1,
+        -VALUE_TB,
         VALUE_DRAW - 2,
         VALUE_DRAW,
         VALUE_DRAW + 2,
-        VALUE_MATE - MAX_PLY - 1,
+        VALUE_TB,
     ];
 
     let mut result = ProbeState::Ok;
@@ -2564,7 +2642,7 @@ fn root_probe_wdl_with(
         let mut moved = unsafe { ScopedMove::new(pos, mv) };
         let pos = &mut *moved;
 
-        let wdl = if pos.is_draw(1) {
+        let wdl = if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
             WDLScore::WDLDraw
         } else {
             -probe_wdl_with(tables, pos, &mut result)
@@ -2647,6 +2725,9 @@ pub fn rank_root_moves(
     }
 
     if config.root_in_tb {
+        config.dtz_ranked = dtz_available;
+
+        // Sort moves according to TB rank
         root_moves.sort_by_key(|m| core::cmp::Reverse(m.tb_rank));
 
         // Probe during search only if DTZ is not available and we are winning
