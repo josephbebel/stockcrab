@@ -1064,13 +1064,13 @@ fn setoption_rejected_value_has_no_side_effects() {
 fn setoption_numapolicy_changes_the_numa_config() {
     let mut uci = UciEngine::new(&[]);
 
-    // A custom config replaces the system topology...
-    uci.setoption("setoption name NumaPolicy value 0-1:2-3");
-    assert_eq!(uci.numa_config_string(), "0-1:2-3");
+    // A custom config replaces the system topology (CPUs 0 and 1 exist on every CI runner)...
+    uci.setoption("setoption name NumaPolicy value 0:1");
+    assert_eq!(uci.numa_config_string(), "0:1");
 
     // ...an unparsable value keeps the previous config...
     uci.setoption("setoption name NumaPolicy value garbage");
-    assert_eq!(uci.numa_config_string(), "0-1:2-3");
+    assert_eq!(uci.numa_config_string(), "0:1");
 
     // ...and `none` collapses everything into one node.
     uci.setoption("setoption name NumaPolicy value none");

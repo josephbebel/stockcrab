@@ -154,14 +154,16 @@ fn unknown_command_echoes_the_untrimmed_line() {
 
 #[test]
 fn numa_policy_string_parsing_matches_cpp() {
-    // (value, expected info string). Unparsable items are skipped, an empty result or a duplicate
-    // CPU keeps the previous configuration.
+    // (value, expected info string). Unparsable items are skipped, an empty result, a duplicate
+    // CPU or a CPU the system does not have keeps the previous configuration. Only CPUs 0 and 1
+    // are named, which every CI runner has.
     for (value, expected) in [
-        ("0-3:4-7", "Available processors: 0-3:4-7"),
+        ("0-1", "Available processors: 0-1"),
+        ("0:1", "Available processors: 0:1"),
         ("0, 1", "Available processors: 0-1"),
         ("0,abc", "Available processors: 0"),
         ("1:", "Available processors: 1"),
-        ("+1:2", "Available processors: 1:2"),
+        ("+0:1", "Available processors: 0:1"),
         (
             "abc",
             "NumaPolicy: invalid value 'abc', keeping previous config.",
@@ -177,6 +179,10 @@ fn numa_policy_string_parsing_matches_cpp() {
         (
             "0-1048576",
             "NumaPolicy: invalid value '0-1048576', keeping previous config.",
+        ),
+        (
+            "999999",
+            "NumaPolicy: invalid value '999999', keeping previous config.",
         ),
     ] {
         let (stdout, code) =
