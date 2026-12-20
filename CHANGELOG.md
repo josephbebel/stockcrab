@@ -2,6 +2,8 @@
 
 ## 0.3.0
 
+- The version's build metadata names the Stockfish base, so this release is
+  `0.3.0+sf.dev-20261219-a7af0dc9`. The engine reports it in its name.
 - Sync search and evaluation through Stockfish `a7af0dc9`. The pinned network
   is `nn-f12a5c2e781c.nnue`, and the default single-thread bench matches C++
   at 2,253,975 nodes.

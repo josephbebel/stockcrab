@@ -14,6 +14,9 @@ The current reference is Stockfish `a7af0dc93bb5091a3b9096d169a8877c2a49383d` wi
 `nn-f12a5c2e781c.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
 2,253,975 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
 
+The crate version follows semantic versioning for the Rust API. Its build metadata names the
+Stockfish base, as in `0.3.0+sf.dev-20261219-a7af0dc9`.
+
 ## Quickstart
 
 From a source checkout with Rust 1.98 or newer:

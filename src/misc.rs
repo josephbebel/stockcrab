@@ -42,7 +42,7 @@ const UPSTREAM_REF: &str = env!("STOCKCRAB_UPSTREAM_REF");
 /// Returns the full name of this engine build:
 ///
 /// ```text
-/// Stockcrab 0.3.0 (git abcd1234)
+/// Stockcrab 0.3.0+sf.dev-20261219-a7af0dc9 (git abcd1234)
 /// ```
 ///
 /// Everything comes from compile-time metadata (crate version and git hash via
@@ -1316,6 +1316,33 @@ mod tests {
         assert_eq!(v, engine_version_info());
         assert!(!upstream_reference().is_empty());
         assert!(compiler_info().contains(&format!("based on Stockfish {}", upstream_reference())));
+    }
+
+    /// The `+sf.` build metadata of the crate version names the Stockfish base: upstream's dev
+    /// tag name (`dev-YYYYMMDD-<commit>`) or a release number. A dev name must match the commit
+    /// pinned in `config/upstream.env`.
+    #[test]
+    fn version_metadata_names_the_upstream_base() {
+        let (_, label) = env!("CARGO_PKG_VERSION")
+            .split_once("+sf.")
+            .expect("the crate version carries `+sf.<Stockfish base>` build metadata");
+        if let Some(dev) = label.strip_prefix("dev-") {
+            let (date, commit) = dev.split_once('-').expect("dev-YYYYMMDD-<commit>");
+            assert!(
+                date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()),
+                "{label}"
+            );
+            assert!(
+                commit.len() >= 8 && upstream_reference().starts_with(commit),
+                "version label {label} does not name the pinned commit {}",
+                upstream_reference()
+            );
+        } else {
+            assert!(
+                label.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+                "{label}"
+            );
+        }
     }
 
     #[test]

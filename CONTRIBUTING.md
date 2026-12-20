@@ -77,7 +77,10 @@ line of the bench searches; it exits non-zero on any difference. From `Stockfish
 1. Review the upstream commits since `STOCKFISH_REVISION` and port each applicable change to the
    like-named module, keeping upstream's structure, names and comments (the step headings in
    `search()` follow upstream's numbering).
-2. Update `config/upstream.env` (revision, network and its SHA-256, bench node count).
+2. Update `config/upstream.env` (revision, network and its SHA-256, bench node count), and the
+   `+sf.` build metadata of the version in `Cargo.toml`: upstream's dev tag name for the commit
+   (`dev-YYYYMMDD-<commit>`, as in its `stockfish-dev-…` tags), or the release number when the
+   sync lands on a Stockfish release.
 3. Check that `bench` prints upstream's node count, run `scripts/parity.sh`, and re-derive any
    golden test values from the C++ engine.
 
