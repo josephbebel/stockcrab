@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+- Sync search and evaluation through Stockfish `a7af0dc9`. The pinned network
+  is `nn-f12a5c2e781c.nnue`, and the default single-thread bench matches C++
+  at 2,253,975 nodes.
+- Faster NNUE evaluation and move ordering, as in Stockfish: SSE2 dense layers
+  and a non-zero input bitset on x86-64, ray-space threat updates and quiet
+  move routing on AVX-512 ICL CPUs, and faster move sorting without AVX-512.
+- `export_net` writes only an embedded network. Stockcrab embeds none, so it
+  now reports that there is nothing to export, and the network writers are
+  removed from the low-level API.
+- `NumaPolicy` rejects CPU indices that do not exist on the system.
+- `fetch-net` now uses the `aws-lc-rs` TLS backend, which compiles C code.
+
 ## 0.2.0
 
 - Embed Stockcrab with `analysis::Analyzer`. Pass an explicit NNUE path and

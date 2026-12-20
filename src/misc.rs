@@ -42,7 +42,7 @@ const UPSTREAM_REF: &str = env!("STOCKCRAB_UPSTREAM_REF");
 /// Returns the full name of this engine build:
 ///
 /// ```text
-/// Stockcrab 0.2.0 (git abcd1234)
+/// Stockcrab 0.3.0 (git abcd1234)
 /// ```
 ///
 /// Everything comes from compile-time metadata (crate version and git hash via
