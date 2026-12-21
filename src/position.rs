@@ -509,39 +509,19 @@ pub struct Position {
     // `Position` itself stays small and cheap to move around.
     scratch_dirties: Box<Dirties>,
     state_idx: u16,
-    /// Current state: always `ring + state_idx`.
-    st: *mut StateInfo,
-    /// The ring buffer of states (C++ `StateInfo stateInfos[MAX_HIST]`): slot 0 of a heap array
-    /// of `MAX_HIST` states owned by this position (from `Box::into_raw`, freed in `Drop`). It is
-    /// held as a raw pointer rather than a `Box`, because moving a `Box` would assert unique
-    /// access and invalidate `st`; on the heap, `st` stays valid when the position is moved.
-    ring: *mut StateInfo,
+    /// The ring buffer of states (C++ `StateInfo stateInfos[MAX_HIST]`).
+    ring: Box<[StateInfo; MAX_HIST]>,
 }
 
-impl Drop for Position {
-    fn drop(&mut self) {
-        // SAFETY: `ring` came from `Box::into_raw` of a `Box<[StateInfo; MAX_HIST]>` in
-        // `alloc_ring` and is freed only here.
-        drop(unsafe { Box::from_raw(self.ring.cast::<[StateInfo; MAX_HIST]>()) });
-    }
-}
-
-// SAFETY: the raw pointers, `st` and `ring`, point into the position's own heap ring, which
-// moves with it and is never shared, so sending a Position sends everything it points to.
-// It is not `Sync`: `threats_by` fills a `Cell` cache through `&self`.
-unsafe impl Send for Position {}
 // A panic cannot leave the threat cache half-written: it is replaced by one `Cell::set` of a
 // fully computed array.
 impl core::panic::RefUnwindSafe for Position {}
 
-/// A new state ring holding `states` (C++ `set` memsets the whole Position, ring included), as
-/// the raw slot-0 pointer that `Position::ring` owns.
-fn alloc_ring(states: Vec<StateInfo>) -> *mut StateInfo {
-    let ring: Box<[StateInfo; MAX_HIST]> = states
+fn alloc_ring(states: Vec<StateInfo>) -> Box<[StateInfo; MAX_HIST]> {
+    states
         .into_boxed_slice()
         .try_into()
-        .unwrap_or_else(|_| unreachable!("a state ring has MAX_HIST elements"));
-    Box::into_raw(ring).cast::<StateInfo>()
+        .unwrap_or_else(|_| unreachable!("a state ring has MAX_HIST elements"))
 }
 
 #[inline(always)]
@@ -598,11 +578,6 @@ impl Clone for Position {
     /// Deep copy, history ring included (C++ `set` + `copy_state_infos`), so the clone keeps
     /// the same repetition history and is independent of the original.
     fn clone(&self) -> Self {
-        // SAFETY: `ring` points to the `MAX_HIST` initialised states of this position's ring.
-        let states = unsafe { core::slice::from_raw_parts(self.ring, MAX_HIST) };
-        let ring = alloc_ring(states.to_vec());
-        // SAFETY: `state_idx < MAX_HIST`; the pointer has the provenance of the whole ring.
-        let st = unsafe { ring.add(usize::from(self.state_idx)) };
         Position {
             board: self.board,
             by_type_bb: self.by_type_bb,
@@ -616,8 +591,7 @@ impl Clone for Position {
             chess960: self.chess960,
             scratch_dirties: self.scratch_dirties.clone(),
             state_idx: self.state_idx,
-            st,
-            ring,
+            ring: self.ring.clone(),
         }
     }
 }
@@ -645,7 +619,6 @@ impl Position {
 
     // Private builder: never published by a safe constructor before FEN validation finishes.
     fn empty_builder() -> Self {
-        // The pointer has the provenance of the whole ring.
         let ring = alloc_ring(vec![StateInfo::default(); MAX_HIST]);
         Position {
             board: [Piece::NoPiece; SQUARE_NB],
@@ -660,68 +633,56 @@ impl Position {
             chess960: false,
             scratch_dirties: Box::new(Dirties::default()),
             state_idx: 0,
-            st: ring,
             ring,
         }
     }
 
     /// The current [`StateInfo`].
-    ///
-    /// Every method of `Position` reads the current state through this accessor, so the
-    /// raw-pointer invariant is stated once: `self.ring` points to slot 0 of the position's own
-    /// heap ring (with the provenance of all of it; it never moves) and `self.st` is always
-    /// `ring + state_idx`. No reference to the whole ring is created while a state is borrowed
-    /// mutably: every slot is reached through `ring`.
     #[inline(always)]
     pub(crate) fn st(&self) -> &StateInfo {
-        // SAFETY: see the invariant above.
-        unsafe { &*self.st }
+        &self.ring[hist_index(usize::from(self.state_idx))]
     }
 
     /// The state `back` plies before the current one in the ring
     /// (C++ `stateInfos[(stateIdx - back) & (MAX_HIST - 1)]`).
     #[inline(always)]
     fn st_back(&self, back: usize) -> &StateInfo {
-        let idx = hist_index(usize::from(self.state_idx).wrapping_sub(back));
-        // SAFETY: `idx < MAX_HIST`, in bounds of the ring; for `back % MAX_HIST != 0` it is not
-        // the current slot, which callers may hold mutably.
-        unsafe { &*self.ring.add(idx) }
+        &self.ring[hist_index(usize::from(self.state_idx).wrapping_sub(back))]
     }
 
-    /// Advances `st` to the next ring slot (C++ `stateIdx = (stateIdx + 1) & (MAX_HIST - 1)`).
-    /// Steps the pointer instead of recomputing `ring + idx * size_of::<StateInfo>()`.
+    /// Advances `state_idx` to the next ring slot (C++ `stateIdx = (stateIdx + 1) & (MAX_HIST - 1)`).
     #[inline(always)]
     fn next_state(&mut self) {
-        let idx = hist_index(usize::from(self.state_idx) + 1);
-        self.state_idx = idx as u16;
-        self.st = if idx == 0 {
-            self.ring
-        } else {
-            // SAFETY: for idx > 0, `st` was slot idx - 1, so `st + 1` is slot idx; both in bounds.
-            unsafe { self.st.add(1) }
-        };
+        self.state_idx = hist_index(usize::from(self.state_idx) + 1) as u16;
     }
 
-    /// Steps `st` back to the previous ring slot.
+    /// Steps `state_idx` back to the previous ring slot.
     #[inline(always)]
     fn previous_state(&mut self) {
-        let idx = usize::from(self.state_idx);
-        self.state_idx = hist_index(idx.wrapping_sub(1)) as u16;
-        // SAFETY: for idx > 0, `st - 1` is slot idx - 1; slot MAX_HIST - 1 is in bounds.
-        self.st = unsafe {
-            if idx == 0 {
-                self.ring.add(MAX_HIST - 1)
-            } else {
-                self.st.sub(1)
-            }
-        };
+        self.state_idx = hist_index(usize::from(self.state_idx).wrapping_sub(1)) as u16;
     }
 
-    /// Mutable access to the current [`StateInfo`]; same invariant as [`Position::st`].
+    /// Mutable access to the current [`StateInfo`].
     #[inline(always)]
     fn st_mut(&mut self) -> &mut StateInfo {
-        // SAFETY: see the invariant on `st`; `&mut self` guarantees exclusive access.
-        unsafe { &mut *self.st }
+        &mut self.ring[hist_index(usize::from(self.state_idx))]
+    }
+
+    /// Copies the first `byte_len` bytes from ring slot `src_idx` to distinct ring slot `dst_idx`.
+    #[inline(always)]
+    fn copy_state_prefix(&mut self, src_idx: usize, dst_idx: usize, byte_len: usize) {
+        debug_assert!(src_idx != dst_idx && src_idx < MAX_HIST && dst_idx < MAX_HIST);
+        debug_assert!(byte_len <= core::mem::size_of::<StateInfo>());
+        let base = self.ring.as_mut_ptr();
+        // SAFETY: `src_idx` and `dst_idx` are distinct in-bounds slots of `self.ring`, and
+        // `byte_len <= size_of::<StateInfo>()` covers only plain-data prefix fields.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                base.add(src_idx) as *const u8,
+                base.add(dst_idx) as *mut u8,
+                byte_len,
+            );
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1592,17 +1553,14 @@ impl Position {
     }
 
     /// Calculates `st->blockersForKing[c]` and `st->pinners[~c]`,
-    /// which store respectively the pieces preventing king of color c from being in check
-    /// and the slider pieces of color ~c pinning pieces of color c to the king.
+    /// Returns `(blockers_for_king[c], pinners[!c])`: the pieces preventing king of color `c`
+    /// from being in check and the opposing sliders pinning pieces of color `c` to that king.
     #[inline(always)]
-    fn update_slider_blockers_st(&self, st: &mut StateInfo, c: Color) {
+    fn slider_blockers_for(&self, c: Color) -> (Bitboard, Bitboard) {
         // `set_fen` guarantees exactly one king per colour (C++ only asserts this).
         let ksq = self.square_of(c, PieceType::King);
-        // SAFETY: c is Color (0 or 1), arrays have 2 elements
-        unsafe {
-            *st.blockers_for_king.get_unchecked_mut(c as usize) = 0;
-            *st.pinners.get_unchecked_mut((!c) as usize) = 0;
-        }
+        let mut blockers = 0u64;
+        let mut pinners = 0u64;
         // Snipers are opposing sliders aligned with our king on empty board
         let rook_like = bitboard::attacks_empty(PieceType::Rook, ksq)
             & self.pieces_of_types(&[PieceType::Queen, PieceType::Rook]);
@@ -1616,18 +1574,13 @@ impl Position {
             let sniper_sq = bitboard::pop_lsb(&mut s);
             let b = bitboard::between_bb_pub(ksq, sniper_sq) & occupancy;
             if b != 0 && !bitboard::more_than_one(b) {
-                // SAFETY: c is Color (0 or 1), arrays have 2 elements
-                unsafe {
-                    *st.blockers_for_king.get_unchecked_mut(c as usize) |= b;
-                }
+                blockers |= b;
                 if (b & self.pieces_of_color(c)) != 0 {
-                    // SAFETY: c is Color (0 or 1) and `pinners` has COLOR_NB = 2 elements, so `!c` is also in bounds.
-                    unsafe {
-                        *st.pinners.get_unchecked_mut((!c) as usize) |= 1u64 << (sniper_sq as u8);
-                    }
+                    pinners |= 1u64 << (sniper_sq as u8);
                 }
             }
         }
+        (blockers, pinners)
     }
 
     /// The squares attacked by `c`'s pieces of type `pt`, with sliders blocked by `occ`.
@@ -1984,37 +1937,24 @@ impl Position {
         // Cache zobrist reference once for the entire function
         let z = zobrist();
 
-        let prev_st = self.st;
+        let prev_idx = hist_index(usize::from(self.state_idx));
         self.next_state();
+        let cur_idx = hist_index(usize::from(self.state_idx));
 
         // Copy some fields of the old state to our new StateInfo object except the
         // ones which are going to be recalculated from scratch anyway
-        // SAFETY: `prev_st` and the new `self.st` are distinct slots of the ring (MAX_HIST > 1),
-        // and STATEINFO_COPY_SIZE = offset_of!(key) is within size_of::<StateInfo>(), so the
-        // byte copy is in bounds and non-overlapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                prev_st as *const u8,
-                self.st as *mut u8,
-                STATEINFO_COPY_SIZE,
-            );
-        }
+        self.copy_state_prefix(prev_idx, cur_idx, STATEINFO_COPY_SIZE);
 
-        // SAFETY: `prev_st` is a live slot of the ring (see `st()`).
-        let mut k: Key = unsafe { (*prev_st).key } ^ ZOBRIST_SIDE;
-
-        // Like C++'s `st`: a local, so the pointer is not re-read from `self` after every store
-        // (the compiler cannot prove they do not alias).
-        // SAFETY: `self.st` is the current slot of the ring; nothing else accesses it during this
-        // call (the debug-only checks read it through `self.st()` but never while a write through
-        // `st` is pending, and `st_back` reads only other slots).
-        let st: &mut StateInfo = unsafe { &mut *self.st };
+        let mut k: Key = self.ring[prev_idx].key ^ ZOBRIST_SIDE;
 
         // Increment ply counters. In particular, rule50 will be reset to zero later on in case of a
         // capture or a pawn move.
         self.game_ply += 1;
-        st.rule50 += 1;
-        st.rep_window = (st.rep_window + 1).min(MAX_HIST as i32 - 1);
+        {
+            let st = &mut self.ring[cur_idx];
+            st.rule50 += 1;
+            st.rep_window = (st.rep_window + 1).min(MAX_HIST as i32 - 1);
+        }
 
         let dpps = &mut dirties.dirty_pawn_pairs;
         let dts = &mut dirties.dirty_threats;
@@ -2059,7 +1999,7 @@ impl Position {
             // Update Zobrist and non-pawn key for rook move
             let rook_keys = z.psq(captured, rfrom) ^ z.psq(captured, rto);
             k ^= rook_keys;
-            st.non_pawn_key[us as usize] ^= rook_keys;
+            self.ring[cur_idx].non_pawn_key[us as usize] ^= rook_keys;
             captured = Piece::NoPiece;
         } else if captured != Piece::NoPiece {
             // Capture (handle EP later)
@@ -2071,7 +2011,7 @@ impl Position {
                 if m.move_type() == MoveType::EnPassant {
                     capsq = to - pawn_push(us);
                     debug_assert!(pc == make_piece(us, PieceType::Pawn));
-                    debug_assert!(Some(to) == st.ep_square);
+                    debug_assert!(Some(to) == self.ring[cur_idx].ep_square);
                     debug_assert!(self.piece_on(to) == Piece::NoPiece);
                     debug_assert!(self.piece_on(capsq) == make_piece(them, PieceType::Pawn));
                     // Only the en passant victim is removed here; ordinary captures
@@ -2079,8 +2019,9 @@ impl Position {
                     // (position.cpp vs position.cpp).
                     self.remove_piece_dts(capsq, dts);
                 }
-                st.pawn_key ^= z.psq(captured, capsq);
+                self.ring[cur_idx].pawn_key ^= z.psq(captured, capsq);
             } else {
+                let st = &mut self.ring[cur_idx];
                 st.non_pawn_material[them as usize] -= piece_value(captured);
                 st.non_pawn_key[them as usize] ^= z.psq(captured, capsq);
                 if type_of(captured) as u8 <= PieceType::Bishop as u8 {
@@ -2096,14 +2037,12 @@ impl Position {
             // `8 + pieceCount[captured] - (type != EN_PASSANT)`: for an
             // en passant capture the victim has already been removed above,
             // for any other capture it is still on the board.
+            let captured_count = self.piece_count_of(captured) as usize
+                - (m.move_type() != MoveType::EnPassant) as usize;
             // SAFETY: `captured` is a real piece (< PIECE_NB) and its piece count is at most 10 (< SQUARE_NB - 8).
-            st.material_key ^= unsafe {
-                z.material_unchecked(
-                    captured as usize,
-                    self.piece_count_of(captured) as usize
-                        - (m.move_type() != MoveType::EnPassant) as usize,
-                )
-            };
+            let mat_delta = unsafe { z.material_unchecked(captured as usize, captured_count) };
+            let st = &mut self.ring[cur_idx];
+            st.material_key ^= mat_delta;
 
             // Reset rule 50 counter
             st.rule50 = 0;
@@ -2117,17 +2056,20 @@ impl Position {
         k ^= move_key;
 
         // Reset en passant square
-        if let Some(ep) = st.ep_square {
+        if let Some(ep) = self.ring[cur_idx].ep_square {
             k ^= z.enpassant(file_of(ep));
-            st.ep_square = None;
+            self.ring[cur_idx].ep_square = None;
         }
 
         // Update castling rights.
-        k ^= z.castling(st.castling_rights);
-        st.castling_rights &= CastlingRights::from_bits_retain(
-            !((self.castling_rights_mask_of(from) | self.castling_rights_mask_of(to)) as u8),
-        );
-        k ^= z.castling(st.castling_rights);
+        let cr_mask =
+            !((self.castling_rights_mask_of(from) | self.castling_rights_mask_of(to)) as u8);
+        {
+            let st = &mut self.ring[cur_idx];
+            k ^= z.castling(st.castling_rights);
+            st.castling_rights &= CastlingRights::from_bits_retain(cr_mask);
+            k ^= z.castling(st.castling_rights);
+        }
 
         // If the moving piece is a pawn do some special extra work
         if type_of(pc) == PieceType::Pawn {
@@ -2141,8 +2083,7 @@ impl Position {
 
                 if pawns != 0 {
                     let ksq = self.square_of(them, PieceType::King);
-                    // SAFETY: `prev_st` is the previous slot of the ring.
-                    let not_blockers = unsafe { !(*prev_st).blockers_for_king[them as usize] };
+                    let not_blockers = !self.ring[prev_idx].blockers_for_king[them as usize];
                     let no_discovery = (bitboard::square_bb_pub(from) & not_blockers) != 0
                         || file_of(from) == file_of(ksq);
 
@@ -2152,7 +2093,7 @@ impl Position {
                     if no_discovery
                         && (pawns & (not_blockers | bitboard::line_bb_pub(ep_square, ksq))) != 0
                     {
-                        st.ep_square = Some(ep_square);
+                        self.ring[cur_idx].ep_square = Some(ep_square);
                         k ^= z.enpassant(file_of(ep_square));
                     }
                 }
@@ -2167,13 +2108,15 @@ impl Position {
                 // Update hash keys
                 // Zobrist::psq[pc][to] is zero, so we don't need to clear it
                 k ^= z.psq(promotion, to);
+                let promo_count = self.piece_count_of(promotion) as usize;
+                let pawn_count = self.piece_count_of(pc) as usize - 1;
                 // SAFETY: `promotion` and `pc` are real pieces (< PIECE_NB) with counts <= 10 (< SQUARE_NB - 8).
-                st.material_key ^= unsafe {
-                    z.material_unchecked(
-                        promotion as usize,
-                        self.piece_count_of(promotion) as usize,
-                    ) ^ z.material_unchecked(pc as usize, self.piece_count_of(pc) as usize - 1)
+                let mat_delta = unsafe {
+                    z.material_unchecked(promotion as usize, promo_count)
+                        ^ z.material_unchecked(pc as usize, pawn_count)
                 };
+                let st = &mut self.ring[cur_idx];
+                st.material_key ^= mat_delta;
                 st.non_pawn_key[us as usize] ^= z.psq(promotion, to);
 
                 if pt as u8 <= PieceType::Bishop as u8 {
@@ -2184,13 +2127,13 @@ impl Position {
                 st.non_pawn_material[us as usize] += piece_value(promotion);
             }
 
-            // Update pawn hash key
+            // Update pawn hash key and reset rule 50 draw counter
+            let st = &mut self.ring[cur_idx];
             st.pawn_key ^= move_key;
-
-            // Reset rule 50 draw counter
             st.rule50 = 0;
             st.rep_window = 0;
         } else {
+            let st = &mut self.ring[cur_idx];
             st.non_pawn_key[us as usize] ^= move_key;
 
             if type_of(pc) as u8 <= PieceType::Bishop as u8 {
@@ -2199,7 +2142,7 @@ impl Position {
         }
 
         // Update the key with the final value
-        st.key = k;
+        self.ring[cur_idx].key = k;
 
         // Move the piece. The tricky Chess960 castling is handled earlier.
         // Mirrors C++ position.cpp (including the ordering, which the
@@ -2223,36 +2166,40 @@ impl Position {
             }
         }
 
-        // Set capture piece
-        st.captured_piece = captured;
-
-        // Calculate checkers bitboard (if move gives check)
+        // Set capture piece and checkers bitboard (if move gives check)
         // Match upstream's hot path: ordinary moves use zero, and only moves
         // already known to give check pay for the attacker lookup.
-        st.checkers_bb = if gives_check {
+        let checkers_bb = if gives_check {
             self.attackers_to(self.square_of(them, PieceType::King)) & self.pieces_of_color(us)
         } else {
             0
         };
+        {
+            let st = &mut self.ring[cur_idx];
+            st.captured_piece = captured;
+            st.checkers_bb = checkers_bb;
+        }
 
         self.side_to_move = !self.side_to_move;
 
         // Update king attacks used for fast check detection
-        self.set_extra_bitboards_st(st);
+        self.set_extra_bitboards();
 
-        st.piece_placement = pack_pieces(&self.board);
+        let piece_placement = pack_pieces(&self.board);
+        self.ring[cur_idx].piece_placement = piece_placement;
 
         // Calculate the repetition info. It is the ply distance from the previous
         // occurrence of the same position, negative in the 3-fold case, or zero
         // if the position was not repeated.
-        st.repetition = 0;
-        let end = st.rep_window;
+        self.ring[cur_idx].repetition = 0;
+        let end = self.ring[cur_idx].rep_window;
         if end >= 4 {
             let mut i = 4;
             while i <= end {
                 let stp = self.st_back(i as usize);
-                if stp.key == st.key && stp.piece_placement == st.piece_placement {
-                    st.repetition = if stp.repetition != 0 { -i } else { i };
+                if stp.key == k && stp.piece_placement == piece_placement {
+                    let rep = if stp.repetition != 0 { -i } else { i };
+                    self.ring[cur_idx].repetition = rep;
                     break;
                 }
                 i += 2;
@@ -2355,33 +2302,29 @@ impl Position {
         // Cache zobrist reference
         let z = zobrist();
 
-        let previous_st = self.st;
+        let prev_idx = hist_index(usize::from(self.state_idx));
         self.next_state();
+        let cur_idx = hist_index(usize::from(self.state_idx));
 
-        // SAFETY: `previous_st` and the new `self.st` are distinct slots of the ring
-        // (MAX_HIST > 1), and `offset_of!(blockers_for_king)` is within `size_of::<StateInfo>()`
-        // (`repr(C)`), so the byte copy is in bounds and non-overlapping, and it only overwrites
-        // plain-data fields of an initialised slot.
-        unsafe {
-            // Remaining fields are recomputed, invalidated or overwritten below.
-            core::ptr::copy_nonoverlapping(
-                previous_st as *const u8,
-                self.st as *mut u8,
-                core::mem::offset_of!(StateInfo, blockers_for_king),
-            );
-            (*self.st).piece_placement = (*previous_st).piece_placement;
+        // Remaining fields are recomputed, invalidated or overwritten below.
+        self.copy_state_prefix(
+            prev_idx,
+            cur_idx,
+            core::mem::offset_of!(StateInfo, blockers_for_king),
+        );
+        self.ring[cur_idx].piece_placement = self.ring[prev_idx].piece_placement;
 
-            // Remove EP from key if present and clear it
-            if let Some(ep) = self.st().ep_square {
-                self.st_mut().key ^= z.enpassant(file_of(ep));
-                self.st_mut().ep_square = None;
-            }
-            // Toggle side in key
-            self.st_mut().key ^= ZOBRIST_SIDE;
-            self.st_mut().rep_window = 0;
-            self.st_mut().captured_piece = Piece::NoPiece;
-            self.st_mut().repetition = 0;
+        // Remove EP from key if present and clear it
+        if let Some(ep) = self.ring[cur_idx].ep_square {
+            self.ring[cur_idx].key ^= z.enpassant(file_of(ep));
+            self.ring[cur_idx].ep_square = None;
         }
+        // Toggle side in key
+        let st = &mut self.ring[cur_idx];
+        st.key ^= ZOBRIST_SIDE;
+        st.rep_window = 0;
+        st.captured_piece = Piece::NoPiece;
+        st.repetition = 0;
         self.side_to_move = !self.side_to_move;
         self.game_ply += 1;
         // Recompute derived info dependent on stm
@@ -3561,30 +3504,26 @@ impl Position {
     /// computed lazily by `compute_threats()`.
     #[inline(always)]
     fn set_extra_bitboards(&mut self) {
-        // SAFETY: `self.st` is live (see `st()`) and `&mut self` guarantees exclusive access.
-        let st = unsafe { &mut *self.st };
-        self.set_extra_bitboards_st(st);
-    }
-
-    /// `set_extra_bitboards` writing into `st`, which `do_move` holds in a local so the state
-    /// pointer is not reloaded from `self` after every store.
-    #[inline(always)]
-    fn set_extra_bitboards_st(&self, st: &mut StateInfo) {
-        self.update_slider_blockers_st(st, Color::White);
-        self.update_slider_blockers_st(st, Color::Black);
+        let (white_blockers, black_pinners) = self.slider_blockers_for(Color::White);
+        let (black_blockers, white_pinners) = self.slider_blockers_for(Color::Black);
         let ksq = self.square_of(!self.side_to_move, PieceType::King);
-        st.check_squares[PieceType::Pawn as usize] =
-            bitboard::pawn_attacks_from_square(ksq, !self.side_to_move);
-        st.check_squares[PieceType::Knight as usize] =
-            bitboard::attacks_bb(PieceType::Knight, ksq, 0);
+        let pawn_checks = bitboard::pawn_attacks_from_square(ksq, !self.side_to_move);
+        let knight_checks = bitboard::attacks_bb(PieceType::Knight, ksq, 0);
         // Fetch both slider attack sets from the same dual entry, mirroring
         // C++ `both_attacks_bb(ksq, pieces())`.
         let (b_attacks, r_attacks) = bitboard::both_attacks_bb(ksq, self.pieces());
+
+        let st = self.st_mut();
+        st.blockers_for_king[Color::White as usize] = white_blockers;
+        st.blockers_for_king[Color::Black as usize] = black_blockers;
+        st.pinners[Color::White as usize] = white_pinners;
+        st.pinners[Color::Black as usize] = black_pinners;
+        st.check_squares[PieceType::Pawn as usize] = pawn_checks;
+        st.check_squares[PieceType::Knight as usize] = knight_checks;
         st.check_squares[PieceType::Bishop as usize] = b_attacks;
         st.check_squares[PieceType::Rook as usize] = r_attacks;
         st.check_squares[PieceType::Queen as usize] = b_attacks | r_attacks;
         st.check_squares[PieceType::King as usize] = 0;
-
         st.threats.set([0; PIECE_TYPE_NB]);
     }
 

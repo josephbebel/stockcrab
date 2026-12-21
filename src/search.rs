@@ -402,30 +402,205 @@ impl Skill {
     }
 }
 
+/// Borrowed cursor into the per-ply [`Stack`] array (C++ `Stack* ss`).
+///
+/// In release builds this is a single pointer (matching C++'s 1-register ABI); in debug builds
+/// it also carries the backing slice bounds and asserts every offset stays in range.
+struct StackCursor<'a> {
+    ptr: *mut Stack,
+    #[cfg(debug_assertions)]
+    base: *mut Stack,
+    #[cfg(debug_assertions)]
+    len: usize,
+    _marker: core::marker::PhantomData<&'a mut [Stack]>,
+}
+
+/// Shared (read-only) counterpart of [`StackCursor`] (C++ `const Stack* ss`).
+#[derive(Copy, Clone)]
+struct StackRef<'a> {
+    ptr: *const Stack,
+    #[cfg(debug_assertions)]
+    base: *const Stack,
+    #[cfg(debug_assertions)]
+    len: usize,
+    _marker: core::marker::PhantomData<&'a [Stack]>,
+}
+
+impl<'a> StackCursor<'a> {
+    #[inline(always)]
+    fn new(stack: &'a mut [Stack], idx: usize) -> Self {
+        assert!(idx < stack.len());
+        let base = stack.as_mut_ptr();
+        // SAFETY: `idx < stack.len()` was just asserted; deriving from `stack.as_mut_ptr()`
+        // preserves provenance over the entire slice.
+        let ptr = unsafe { base.add(idx) };
+        Self {
+            ptr,
+            #[cfg(debug_assertions)]
+            base,
+            #[cfg(debug_assertions)]
+            len: stack.len(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn check_offset(&self, offset: isize) {
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: `self.ptr` and `self.base` belong to the same allocation.
+            let cur = unsafe { self.ptr.offset_from(self.base) };
+            let target = cur + offset;
+            debug_assert!(
+                target >= 0 && (target as usize) < self.len,
+                "StackCursor offset {offset} out of bounds (cur={cur}, len={})",
+                self.len
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = offset;
+    }
+
+    #[inline(always)]
+    fn get(&self, offset: isize) -> &Stack {
+        self.check_offset(offset);
+        // SAFETY: `ptr` has provenance over the whole stack slice and search keeps `ply` within
+        // `0..MAX_PLY` with 7 front padding slots and 2 tail slots (verified by `check_offset` in debug).
+        unsafe { &*self.ptr.offset(offset) }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, offset: isize) -> &mut Stack {
+        self.check_offset(offset);
+        // SAFETY: same as `get`, and `&mut self` guarantees exclusive access to the stack slice.
+        unsafe { &mut *self.ptr.offset(offset) }
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> StackCursor<'_> {
+        self.check_offset(1);
+        StackCursor {
+            // SAFETY: `ptr + 1` stays within the stack slice (checked in debug).
+            ptr: unsafe { self.ptr.add(1) },
+            #[cfg(debug_assertions)]
+            base: self.base,
+            #[cfg(debug_assertions)]
+            len: self.len,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn reborrow(&mut self) -> StackCursor<'_> {
+        StackCursor {
+            ptr: self.ptr,
+            #[cfg(debug_assertions)]
+            base: self.base,
+            #[cfg(debug_assertions)]
+            len: self.len,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn as_ref(&self) -> StackRef<'_> {
+        StackRef {
+            ptr: self.ptr,
+            #[cfg(debug_assertions)]
+            base: self.base,
+            #[cfg(debug_assertions)]
+            len: self.len,
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl core::ops::Deref for StackCursor<'_> {
+    type Target = Stack;
+    #[inline(always)]
+    fn deref(&self) -> &Stack {
+        // SAFETY: `self.ptr` always points to an initialized element of the borrowed stack slice.
+        unsafe { &*self.ptr }
+    }
+}
+
+impl core::ops::DerefMut for StackCursor<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Stack {
+        // SAFETY: `self.ptr` always points to an initialized element of the exclusively borrowed stack slice.
+        unsafe { &mut *self.ptr }
+    }
+}
+
+impl<'a> StackRef<'a> {
+    #[inline(always)]
+    fn check_offset(&self, offset: isize) {
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: `self.ptr` and `self.base` belong to the same allocation.
+            let cur = unsafe { self.ptr.offset_from(self.base) };
+            let target = cur + offset;
+            debug_assert!(
+                target >= 0 && (target as usize) < self.len,
+                "StackRef offset {offset} out of bounds (cur={cur}, len={})",
+                self.len
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = offset;
+    }
+
+    #[inline(always)]
+    fn get(&self, offset: isize) -> &Stack {
+        self.check_offset(offset);
+        // SAFETY: `ptr` has provenance over the whole stack slice and offset stays in bounds.
+        unsafe { &*self.ptr.offset(offset) }
+    }
+
+    #[inline(always)]
+    fn offset(&self, offset: isize) -> StackRef<'a> {
+        self.check_offset(offset);
+        StackRef {
+            // SAFETY: offset stays within the stack slice (checked in debug).
+            ptr: unsafe { self.ptr.offset(offset) },
+            #[cfg(debug_assertions)]
+            base: self.base,
+            #[cfg(debug_assertions)]
+            len: self.len,
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl core::ops::Deref for StackRef<'_> {
+    type Target = Stack;
+    #[inline(always)]
+    fn deref(&self) -> &Stack {
+        // SAFETY: `self.ptr` always points to an initialized element of the borrowed stack slice.
+        unsafe { &*self.ptr }
+    }
+}
+
 /// Detect shuffling moves in order to limit search explosions. Added in upstream PR #6447 as
 /// non-regression, so its parameters should not be tuned.
 #[inline(always)]
-fn is_shuffling(mv: Move, ss: *const Stack, pos: &Position) -> bool {
-    // SAFETY: `ss` points into the Stack array allocated in iterative_deepening (ply 0 at index 7, so there
-    // are 7 entries of front padding); `ss-2`/`ss-4` are only reached once ply >= 20, well inside the array.
-    unsafe {
-        // Early exit for captures or low rule50
-        if pos.capture_stage(mv) || pos.rule50_count() < 10 {
-            return false;
-        }
-
-        // Early exit for low plies from null or low ply
-        if pos.rep_window() < 6 || (*ss).ply < 20 {
-            return false;
-        }
-
-        // Check if the move is going back to where a previous piece came from
-        let ss_m2 = ss.offset(-2);
-        let ss_m4 = ss.offset(-4);
-
-        mv.from_sq() == (*ss_m2).current_move.to_sq()
-            && (*ss_m2).current_move.from_sq() == (*ss_m4).current_move.to_sq()
+fn is_shuffling(mv: Move, ss: StackRef<'_>, pos: &Position) -> bool {
+    // Early exit for captures or low rule50
+    if pos.capture_stage(mv) || pos.rule50_count() < 10 {
+        return false;
     }
+
+    // Early exit for low plies from null or low ply
+    if pos.rep_window() < 6 || ss.ply < 20 {
+        return false;
+    }
+
+    // Check if the move is going back to where a previous piece came from
+    let ss_m2 = ss.get(-2);
+    let ss_m4 = ss.get(-4);
+
+    mv.from_sq() == ss_m2.current_move.to_sq()
+        && ss_m2.current_move.from_sq() == ss_m4.current_move.to_sq()
 }
 
 /// Raw pointer to the active `TranspositionTable`, valid only while `with_tt_locked` holds the
@@ -1044,34 +1219,27 @@ impl Worker {
         // on the best move is measured against this rather than the MultiPV total.
         let mut total_effort: u64 = 0;
 
-        // Allocate stack with extra size
         // Allocate stack with extra size to allow access from (ss - 7) to (ss + 2):
         // (ss - 7) is needed for update_continuation_histories(ss - 1) which accesses (ss - 6),
         // (ss + 2) is needed for initialization of cutOffCnt.
         let mut stack = vec![Stack::default(); MAX_PLY as usize + 10];
-        // SAFETY: `stack` has `MAX_PLY + 10 >= 10` elements, so `add(7)` stays within the
-        // allocation and preserves provenance over the entire `stack` buffer.
-        let ss = unsafe { stack.as_mut_ptr().add(7) };
+        let mut ss = StackCursor::new(&mut stack, 7);
 
         // Initialize stack sentinels
-        // SAFETY: `stack` has MAX_PLY + 10 entries and `ss` is index 7, so ss-7..=ss+MAX_PLY+2 (indices 0..=MAX_PLY+9) are
-        // in bounds, and `stack` outlives this function's uses; the history pointers stored refer to tables owned by
-        // the shared histories / this worker, which outlive the stack.
-        unsafe {
-            for i in 1..=7 {
-                (*ss.offset(-i)).continuation_history =
-                    &self.continuation_history()[0][0][NO_PIECE as usize][0] as *const _;
-                (*ss.offset(-i)).continuation_correction_history =
-                    &self.continuation_correction_history[NO_PIECE as usize][0];
-                (*ss.offset(-i)).static_eval = VALUE_NONE;
-            }
-
-            for i in 0..=(MAX_PLY + 2) {
-                (*ss.offset(i as isize)).ply = i;
-            }
-
-            (*ss).pv = pv.as_mut_ptr();
+        for i in 1..=7 {
+            let slot = ss.get_mut(-i);
+            slot.continuation_history =
+                &self.continuation_history()[0][0][NO_PIECE as usize][0] as *const _;
+            slot.continuation_correction_history =
+                &self.continuation_correction_history[NO_PIECE as usize][0];
+            slot.static_eval = VALUE_NONE;
         }
+
+        for i in 0..=(MAX_PLY + 2) {
+            ss.get_mut(i as isize).ply = i;
+        }
+
+        ss.pv = pv.as_mut_ptr();
 
         // Initialize iteration values
         if is_main {
@@ -1221,7 +1389,7 @@ impl Worker {
                         && self.root_moves[pv_idx].previous_score.abs() >= seek_mate_threshold
                 };
 
-                self.search_aspiration_window(ss, multi_pv, search_again_counter);
+                self.search_aspiration_window(&mut ss, multi_pv, search_again_counter);
 
                 if self.should_stop() && pv_idx > 0 {
                     recover_aborted_multipv(&mut self.root_moves, pv_idx, multi_pv);
@@ -1481,7 +1649,7 @@ impl Worker {
     /// widening the window after each fail high or low.
     fn search_aspiration_window(
         &mut self,
-        ss: *mut Stack,
+        ss: &mut StackCursor<'_>,
         multi_pv: usize,
         search_again_counter: i32,
     ) {
@@ -1509,8 +1677,14 @@ impl Worker {
             // Move the position out so the search receives disjoint
             // mutable borrows of the worker and the board.
             let mut root_position = std::mem::take(&mut self.root_pos);
-            let best_value =
-                self.search::<Root>(&mut root_position, ss, alpha, beta, adjusted_depth, false);
+            let best_value = self.search::<Root>(
+                &mut root_position,
+                ss.reborrow(),
+                alpha,
+                beta,
+                adjusted_depth,
+                false,
+            );
             self.root_pos = root_position;
 
             // Bring the best move to the front. It is critical that sorting
@@ -1570,7 +1744,7 @@ impl Worker {
     fn search<NT: NodeType>(
         &mut self,
         pos: &mut Position,
-        ss: *mut Stack,
+        mut ss: StackCursor<'_>,
         mut alpha: Value,
         mut beta: Value,
         mut depth: Depth,
@@ -1585,9 +1759,9 @@ impl Worker {
         // Dive into quiescence search when the depth reaches zero
         if depth <= 0 {
             let result = if pv_node {
-                self.qsearch::<PV>(pos, ss, alpha, beta)
+                self.qsearch::<PV>(pos, ss.reborrow(), alpha, beta)
             } else {
-                self.qsearch::<NonPV>(pos, ss, alpha, beta)
+                self.qsearch::<NonPV>(pos, ss.reborrow(), alpha, beta)
             };
             return result;
         }
@@ -1604,14 +1778,10 @@ impl Worker {
         // Nodes are counted in do_move(), as in C++.
 
         // Check for upcoming repetition
-        // SAFETY: `ss` is this node's Stack entry (see the allocation in iterative_deepening; ply <= MAX_PLY keeps it in bounds).
-        unsafe {
-            // Check if we have an upcoming move that draws by repetition
-            if !root_node && alpha < VALUE_DRAW && pos.upcoming_repetition((*ss).ply) {
-                alpha = value_draw(self.counters.nodes.load(Ordering::Relaxed));
-                if alpha >= beta {
-                    return alpha;
-                }
+        if !root_node && alpha < VALUE_DRAW && pos.upcoming_repetition(ss.ply) {
+            alpha = value_draw(self.counters.nodes.load(Ordering::Relaxed));
+            if alpha >= beta {
+                return alpha;
             }
         }
 
@@ -1643,15 +1813,14 @@ impl Worker {
         // until it returns. Other raw accesses in this block (pv buffers, histories) rely on the invariants noted at each use.
         unsafe {
             // Step 1. Initialize node
-            (*ss).in_check = pos.checkers() != 0;
-            (*ss).move_count = 0;
+            ss.in_check = pos.checkers() != 0;
+            ss.move_count = 0;
             // Determine whether this node is still following the principal variation
             // from the previous iteration (used to gate IIR and some pruning).
-            (*ss).follow_pv = root_node
-                || ((*ss.offset(-1)).follow_pv
-                    && ((*ss).ply as usize - 1) < self.last_iteration_idx_pv.len()
-                    && (*ss.offset(-1)).current_move
-                        == self.last_iteration_idx_pv[(*ss).ply as usize - 1]);
+            ss.follow_pv = root_node
+                || (ss.get(-1).follow_pv
+                    && (ss.ply as usize - 1) < self.last_iteration_idx_pv.len()
+                    && ss.get(-1).current_move == self.last_iteration_idx_pv[ss.ply as usize - 1]);
 
             // Check for time
             if self.is_main_thread() {
@@ -1660,8 +1829,8 @@ impl Worker {
 
             // Update selective depth
             // Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
-            if pv_node && self.sel_depth < (*ss).ply + 1 {
-                self.sel_depth = (*ss).ply + 1;
+            if pv_node && self.sel_depth < ss.ply + 1 {
+                self.sel_depth = ss.ply + 1;
             }
 
             // Step 2. Check for aborted search or immediate draw (not at the root, like C++)
@@ -1670,8 +1839,8 @@ impl Worker {
             }
 
             if !root_node {
-                if pos.is_draw((*ss).ply) || (*ss).ply >= MAX_PLY {
-                    return if (*ss).ply >= MAX_PLY && !(*ss).in_check {
+                if pos.is_draw(ss.ply) || ss.ply >= MAX_PLY {
+                    return if ss.ply >= MAX_PLY && !ss.in_check {
                         self.evaluate(pos)
                     } else {
                         value_draw(self.counters.nodes.load(Ordering::Relaxed))
@@ -1683,29 +1852,29 @@ impl Worker {
                 // a shorter mate was found upward in the tree then there is no need to search
                 // because we will never beat the current alpha. Equal and opposite logic applies
                 // when being mated. In either case, return a fail-high score.
-                alpha = max(mated_in((*ss).ply), alpha);
-                beta = min(mate_in((*ss).ply + 1), beta);
+                alpha = max(mated_in(ss.ply), alpha);
+                beta = min(mate_in(ss.ply + 1), beta);
                 if alpha >= beta {
                     return alpha;
                 }
             }
 
-            debug_assert!(0 <= (*ss).ply && (*ss).ply < MAX_PLY);
+            debug_assert!(0 <= ss.ply && ss.ply < MAX_PLY);
 
             let us = pos.side_to_move();
             let prior_capture = pos.captured_piece() != NO_PIECE;
-            let excluded_move = (*ss).excluded_move;
-            let prior_reduction = (*ss.offset(-1)).reduction;
+            let excluded_move = ss.excluded_move;
+            let prior_reduction = ss.get(-1).reduction;
 
-            let prev_sq = if (*ss.offset(-1)).current_move.is_ok() {
-                Some((*ss.offset(-1)).current_move.to_sq())
+            let prev_sq = if ss.get(-1).current_move.is_ok() {
+                Some(ss.get(-1).current_move.to_sq())
             } else {
                 None
             };
-            (*ss.offset(-1)).reduction = 0;
-            (*ss).stat_score = 0;
-            (*ss.offset(2)).cutoff_cnt = 0;
-            (*ss.offset(1)).prior_nmp_fail_high = 0;
+            ss.get_mut(-1).reduction = 0;
+            ss.stat_score = 0;
+            ss.get_mut(2).cutoff_cnt = 0;
+            ss.get_mut(1).prior_nmp_fail_high = 0;
 
             best_value = -VALUE_INFINITE;
             max_value = VALUE_INFINITE;
@@ -1717,13 +1886,13 @@ impl Worker {
 
             debug_assert!(tt_hit || (tt_data.mv == Move::none() && tt_data.value == VALUE_NONE));
 
-            (*ss).tt_hit = tt_hit;
+            ss.tt_hit = tt_hit;
             if root_node {
                 tt_data.mv = self.root_moves[self.pv_idx].pv[0];
             }
-            tt_data.value = value_from_tt(tt_data.value, (*ss).ply, pos.rule50_count());
-            (*ss).tt_pv = if excluded_move != Move::none() {
-                (*ss).tt_pv
+            tt_data.value = value_from_tt(tt_data.value, ss.ply, pos.rule50_count());
+            ss.tt_pv = if excluded_move != Move::none() {
+                ss.tt_pv
             } else {
                 pv_node || tt_data.is_pv
             };
@@ -1731,19 +1900,19 @@ impl Worker {
 
             // Step 5. Static evaluation of the position
             let mut unadjusted_static_eval = VALUE_NONE;
-            let correction_value = self.correction_value(pos, ss);
+            let correction_value = self.correction_value(pos, ss.as_ref());
 
-            if (*ss).in_check {
+            if ss.in_check {
                 // Skip early pruning when in check
-                (*ss).static_eval = if (*ss).ply >= 2 {
-                    (*ss.offset(-2)).static_eval
+                ss.static_eval = if ss.ply >= 2 {
+                    ss.get(-2).static_eval
                 } else {
                     VALUE_NONE
                 };
-                eval = (*ss).static_eval;
+                eval = ss.static_eval;
             } else if excluded_move != Move::none() {
-                unadjusted_static_eval = (*ss).static_eval;
-                eval = (*ss).static_eval;
+                unadjusted_static_eval = ss.static_eval;
+                eval = ss.static_eval;
             } else {
                 // Never assume anything about values stored in TT
                 unadjusted_static_eval = if tt_hit && is_valid(tt_data.eval) {
@@ -1751,13 +1920,12 @@ impl Worker {
                 } else {
                     self.evaluate(pos)
                 };
-                (*ss).static_eval =
-                    to_corrected_static_eval(unadjusted_static_eval, correction_value);
+                ss.static_eval = to_corrected_static_eval(unadjusted_static_eval, correction_value);
                 // ttValue can be used as a better position evaluation
-                eval = if tt_hit && supports_eval_adjustment(&tt_data, (*ss).static_eval) {
+                eval = if tt_hit && supports_eval_adjustment(&tt_data, ss.static_eval) {
                     tt_data.value
                 } else {
-                    (*ss).static_eval
+                    ss.static_eval
                 };
 
                 // Static evaluation is saved as it was before adjustment by correction history
@@ -1765,7 +1933,7 @@ impl Worker {
                     tt_writer.write(
                         pos_key,
                         VALUE_NONE,
-                        (*ss).tt_pv,
+                        ss.tt_pv,
                         Bound::NONE,
                         DEPTH_UNSEARCHED,
                         Move::none(),
@@ -1781,13 +1949,12 @@ impl Worker {
             // false otherwise. The improving flag is used in various pruning heuristics.
             // Similarly, opponentWorsening is true if our static evaluation is better
             // for us than at the last ply.
-            let static_eval_diff =
-                if is_valid((*ss.offset(-1)).static_eval) && is_valid((*ss).static_eval) {
-                    (*ss.offset(-1)).static_eval + (*ss).static_eval
-                } else {
-                    0
-                };
-            improving = (*ss).static_eval > (*ss.offset(-2)).static_eval;
+            let static_eval_diff = if is_valid(ss.get(-1).static_eval) && is_valid(ss.static_eval) {
+                ss.get(-1).static_eval + ss.static_eval
+            } else {
+                0
+            };
+            improving = ss.static_eval > ss.get(-2).static_eval;
             opponent_worsening = static_eval_diff > 0;
 
             // Hindsight adjustment of reductions based on static evaluation difference
@@ -1819,16 +1986,16 @@ impl Worker {
                     if tt_data.mv.is_ok() && tt_data.value >= beta {
                         // Bonus for a quiet ttMove that fails high
                         if !tt_capture {
-                            self.update_quiet_histories(pos, ss, tt_data.mv, 142 * depth);
+                            self.update_quiet_histories(pos, ss.as_ref(), tt_data.mv, 142 * depth);
                         }
 
                         // Extra penalty for early quiet moves of the previous ply
                         if let Some(prev_sq) = prev_sq
-                            && (*ss.offset(-1)).move_count < 5
+                            && ss.get(-1).move_count < 5
                             && !prior_capture
                         {
                             self.update_continuation_histories(
-                                ss.offset(-1),
+                                ss.as_ref().offset(-1),
                                 pos.piece_on(prev_sq),
                                 prev_sq,
                                 -2240,
@@ -1897,8 +2064,7 @@ impl Worker {
                 if err != ProbeState::Fail {
                     self.counters.tb_hits.fetch_add(1, Ordering::Relaxed);
 
-                    let (tb_value, bound) =
-                        tablebase_score(wdl, (*ss).ply, self.tb_config.use_rule50);
+                    let (tb_value, bound) = tablebase_score(wdl, ss.ply, self.tb_config.use_rule50);
 
                     if bound == Bound::EXACT
                         || (if bound == Bound::LOWER {
@@ -1909,8 +2075,8 @@ impl Worker {
                     {
                         tt_writer.write(
                             pos_key,
-                            value_to_tt(tb_value, (*ss).ply),
-                            (*ss).tt_pv,
+                            value_to_tt(tb_value, ss.ply),
+                            ss.tt_pv,
                             bound,
                             min(MAX_PLY - 1, depth + 6),
                             Move::none(),
@@ -1935,11 +2101,11 @@ impl Worker {
             // Upstream jumps directly to the move loop for checked nodes. Keep
             // the pruning stages under one branch so the common unchecked path
             // does not carry a separate in-check test at every stage.
-            if !(*ss).in_check {
+            if !ss.in_check {
                 // Use static evaluation difference to improve quiet move ordering
                 // Skip when in check (C++ skips via goto moves_loop)
                 if let Some(prev_sq) = prev_sq
-                    && !(*ss.offset(-1)).in_check
+                    && !ss.get(-1).in_check
                     && !prior_capture
                 {
                     let eval_diff = (-static_eval_diff).clamp(-191, 177) + 60;
@@ -1947,13 +2113,13 @@ impl Worker {
                     {
                         self.main_history
                             .get_unchecked_mut(!us as usize)
-                            .get_unchecked_mut((*ss.offset(-1)).current_move.raw() as usize)
+                            .get_unchecked_mut(ss.get(-1).current_move.raw() as usize)
                             .update(eval_diff * 10);
                     }
 
                     if !tt_hit
                         && piece_type(pos.piece_on(prev_sq)) != PieceType::Pawn
-                        && (*ss.offset(-1)).current_move.move_type() != MoveType::Promotion
+                        && ss.get(-1).current_move.move_type() != MoveType::Promotion
                     {
                         // SAFETY: piece is 0-15, square is 0-63
                         {
@@ -1972,13 +2138,13 @@ impl Worker {
                 // Step 8. Razoring
                 // If eval is really low, skip search entirely and return the qsearch value
                 if all_node && eval < alpha - 339 * depth && !seek_mate {
-                    return self.qsearch::<NonPV>(pos, ss, alpha, beta);
+                    return self.qsearch::<NonPV>(pos, ss.reborrow(), alpha, beta);
                 }
 
                 // Step 9. Futility pruning: child node
                 // The depth condition is important for mate finding. It should NOT be tuned.
                 // Skip when in check (C++ skips via goto moves_loop)
-                if !(*ss).tt_pv
+                if !ss.tt_pv
                     && eval >= beta
                     && (tt_data.mv == Move::none() || tt_capture)
                     && !is_loss(beta)
@@ -1986,7 +2152,7 @@ impl Worker {
                     && depth < if seek_mate { 6 } else { 19 }
                 {
                     let mut futility_mult = min(45 + depth * 4, 87);
-                    futility_mult -= 20 * !(*ss).tt_hit as i32;
+                    futility_mult -= 20 * !ss.tt_hit as i32;
 
                     let futility_margin = futility_mult * depth
                         - (2790 * improving as i32 + 316 * opponent_worsening as i32)
@@ -2001,27 +2167,27 @@ impl Worker {
 
                 // Step 10. Null move search with verification search
                 if cut_node
-                    && (*ss).static_eval + 50 * (*ss).prior_nmp_fail_high
+                    && ss.static_eval + 50 * ss.prior_nmp_fail_high
                         >= beta - 14 * depth - 46 * improving as i32 + 368
                     && excluded_move == Move::none()
                     && pos.non_pawn_material_of(us) > 0
-                    && (*ss).ply >= self.nmp_min_ply
+                    && ss.ply >= self.nmp_min_ply
                     && beta >= -2028
                 {
-                    debug_assert!((*ss.offset(-1)).current_move != Move::null());
+                    debug_assert!(ss.get(-1).current_move != Move::null());
 
                     // Null move dynamic reduction based on depth
                     // Odd threads reduce one ply less
                     let mut reduction =
-                        7 + depth / 3 + (((*ss).static_eval - beta) / 261).clamp(0, (*ss).ply / 2)
+                        7 + depth / 3 + ((ss.static_eval - beta) / 261).clamp(0, ss.ply / 2)
                             - (self.thread_idx & 1) as i32;
                     reduction -= seek_mate as i32 * reduction / 2;
 
-                    self.do_null_move(pos, ss);
+                    self.do_null_move(pos, &mut ss);
 
                     value = -self.search::<NonPV>(
                         pos,
-                        ss.offset(1),
+                        ss.next(),
                         -beta,
                         -beta + 1,
                         depth - reduction,
@@ -2033,7 +2199,7 @@ impl Worker {
                     // Do not return unproven mate or TB scores
                     if value >= beta && !is_win(value) {
                         if self.nmp_min_ply > 0 || depth < 16 {
-                            (*ss).prior_nmp_fail_high += 1;
+                            ss.prior_nmp_fail_high += 1;
                             return value;
                         }
 
@@ -2041,13 +2207,19 @@ impl Worker {
 
                         // Do verification search at high depths, with null move pruning
                         // disabled until ply exceeds nmpMinPly.
-                        self.nmp_min_ply = (*ss).ply + 3 * (depth - reduction) / 4;
-                        let v =
-                            self.search::<NonPV>(pos, ss, beta - 1, beta, depth - reduction, false);
+                        self.nmp_min_ply = ss.ply + 3 * (depth - reduction) / 4;
+                        let v = self.search::<NonPV>(
+                            pos,
+                            ss.reborrow(),
+                            beta - 1,
+                            beta,
+                            depth - reduction,
+                            false,
+                        );
                         self.nmp_min_ply = 0;
 
                         if v >= beta {
-                            (*ss).prior_nmp_fail_high += 1;
+                            ss.prior_nmp_fail_high += 1;
                             return value;
                         }
                     } else if value < beta && value >= beta - 57 && depth >= 2 {
@@ -2057,7 +2229,7 @@ impl Worker {
                 }
 
                 // Skip when in check (C++ skips via goto moves_loop)
-                improving = improving || (*ss).static_eval >= beta;
+                improving = improving || ss.static_eval >= beta;
 
                 // Skip when in check (C++ skips via goto moves_loop)
                 // Step 11. Internal iterative reductions
@@ -2078,7 +2250,7 @@ impl Worker {
                     debug_assert!(prob_cut_beta < VALUE_INFINITE && prob_cut_beta > beta);
 
                     let mut mp =
-                        MovePicker::new_probcut(pos, tt_data.mv, prob_cut_beta - (*ss).static_eval);
+                        MovePicker::new_probcut(pos, tt_data.mv, prob_cut_beta - ss.static_eval);
                     let prob_cut_depth = depth - if improving { 5 } else { 3 };
 
                     loop {
@@ -2094,11 +2266,11 @@ impl Worker {
 
                         debug_assert!(pos.capture_stage(mv));
 
-                        self.do_move(pos, mv, pos.gives_check(mv), true, ss);
+                        self.do_move(pos, mv, pos.gives_check(mv), true, &mut ss);
 
                         value = -self.qsearch::<NonPV>(
                             pos,
-                            ss.offset(1),
+                            ss.next(),
                             -prob_cut_beta,
                             -prob_cut_beta + 1,
                         );
@@ -2107,7 +2279,7 @@ impl Worker {
                         if value >= prob_cut_beta && prob_cut_depth > 0 {
                             value = -self.search::<NonPV>(
                                 pos,
-                                ss.offset(1),
+                                ss.next(),
                                 -prob_cut_beta,
                                 -prob_cut_beta + 1,
                                 prob_cut_depth,
@@ -2120,8 +2292,8 @@ impl Worker {
                         if value >= prob_cut_beta {
                             tt_writer.write(
                                 pos_key,
-                                value_to_tt(value, (*ss).ply),
-                                (*ss).tt_pv,
+                                value_to_tt(value, ss.ply),
+                                ss.tt_pv,
                                 Bound::LOWER,
                                 prob_cut_depth + 1,
                                 mv,
@@ -2153,16 +2325,16 @@ impl Worker {
             // Prepare continuation histories - single array to avoid intermediate allocation
             let cont_hist: [&PieceToHistory; 6] = {
                 [
-                    &*(*ss.offset(-1)).continuation_history,
-                    &*(*ss.offset(-2)).continuation_history,
-                    &*(*ss.offset(-3)).continuation_history,
-                    &*(*ss.offset(-4)).continuation_history,
-                    &*(*ss.offset(-5)).continuation_history,
-                    &*(*ss.offset(-6)).continuation_history,
+                    &*ss.get(-1).continuation_history,
+                    &*ss.get(-2).continuation_history,
+                    &*ss.get(-3).continuation_history,
+                    &*ss.get(-4).continuation_history,
+                    &*ss.get(-5).continuation_history,
+                    &*ss.get(-6).continuation_history,
                 ]
             };
 
-            let mut mp = MovePicker::new_main(pos, tt_data.mv, depth, (*ss).ply);
+            let mut mp = MovePicker::new_main(pos, tt_data.mv, depth, ss.ply);
 
             value = best_value;
             let mut move_count = 0;
@@ -2201,7 +2373,7 @@ impl Worker {
                 }
 
                 move_count += 1;
-                (*ss).move_count = move_count;
+                ss.move_count = move_count;
 
                 if root_node
                     && self.is_main_thread()
@@ -2217,7 +2389,7 @@ impl Worker {
                 }
 
                 if pv_node {
-                    (*ss.offset(1)).pv = core::ptr::null_mut();
+                    ss.get_mut(1).pv = core::ptr::null_mut();
                 }
 
                 extension = 0;
@@ -2237,7 +2409,7 @@ impl Worker {
                 }
 
                 // Increase reduction for ttPv nodes
-                if (*ss).tt_pv {
+                if ss.tt_pv {
                     r += 958;
                 }
 
@@ -2260,7 +2432,7 @@ impl Worker {
 
                         // Futility pruning for captures
                         if !gives_check && lmr_depth < 8 {
-                            let futility_value = (*ss).static_eval
+                            let futility_value = ss.static_eval
                                 + 234
                                 + 238 * lmr_depth
                                 + piece_value(captured_piece)
@@ -2280,7 +2452,7 @@ impl Worker {
                         {
                             continue;
                         }
-                    } else if !(*ss).follow_pv || !pv_node {
+                    } else if !ss.follow_pv || !pv_node {
                         // SAFETY: cont_hist has 6 elements (0-5 valid), piece is 0-15, square is 0-63
                         let history = {
                             (961 * (*cont_hist.get_unchecked(0))
@@ -2321,14 +2493,14 @@ impl Worker {
                         let adjusted_lmr_depth =
                             lmr_depth + lmr_history(history + history_boost, depth);
 
-                        let futility_value = (*ss).static_eval
+                        let futility_value = ss.static_eval
                             + 112 * adjusted_lmr_depth
-                            + 86 * ((*ss).static_eval > alpha) as i32
+                            + 86 * (ss.static_eval > alpha) as i32
                             + 152;
 
                         // Futility pruning: parent node
                         // (*Scaler): Generally, more frequent futility pruning scales well
-                        if !(*ss).in_check && adjusted_lmr_depth < 12 && futility_value <= alpha {
+                        if !ss.in_check && adjusted_lmr_depth < 12 && futility_value <= alpha {
                             if best_value <= futility_value && !is_win(futility_value) {
                                 best_value = futility_value;
                             }
@@ -2359,28 +2531,28 @@ impl Worker {
                 if !root_node
                     && move_ == tt_data.mv
                     && excluded_move == Move::none()
-                    && depth >= 6 + (*ss).tt_pv as i32
+                    && depth >= 6 + ss.tt_pv as i32
                     && is_valid(tt_data.value)
                     && !is_decisive(tt_data.value)
                     && (tt_data.bound & Bound::LOWER) != Bound::NONE
                     && tt_data.depth >= depth - 3
-                    && !is_shuffling(move_, ss, pos)
+                    && !is_shuffling(move_, ss.as_ref(), pos)
                     && !seek_mate
                 {
                     let singular_beta = tt_data.value
-                        - (947 * depth + 970 * ((*ss).tt_pv && !pv_node) as i32 * depth) / 1024;
+                        - (947 * depth + 970 * (ss.tt_pv && !pv_node) as i32 * depth) / 1024;
                     let singular_depth = new_depth / 2;
 
-                    (*ss).excluded_move = move_;
+                    ss.excluded_move = move_;
                     value = self.search::<NonPV>(
                         pos,
-                        ss,
+                        ss.reborrow(),
                         singular_beta - 1,
                         singular_beta,
                         singular_depth,
                         cut_node,
                     );
-                    (*ss).excluded_move = Move::none();
+                    ss.excluded_move = Move::none();
 
                     if value < singular_beta {
                         let corr_val_adj = correction_value.abs() / 201447;
@@ -2389,11 +2561,11 @@ impl Worker {
                             - 161 * !tt_capture as i32
                             - corr_val_adj
                             - 383 * tt_move_history.get() as i32 / 32768
-                            - ((*ss).ply > self.root_depth) as i32 * 37;
+                            - (ss.ply > self.root_depth) as i32 * 37;
                         let triple_margin = 70 + 267 * pv_node as i32 - 198 * !tt_capture as i32
-                            + 79 * (*ss).tt_pv as i32
+                            + 79 * ss.tt_pv as i32
                             - corr_val_adj
-                            - ((*ss).ply > self.root_depth) as i32 * 42;
+                            - (ss.ply > self.root_depth) as i32 * 42;
 
                         extension = 1
                             + (value < singular_beta - double_margin) as i32
@@ -2412,10 +2584,10 @@ impl Worker {
                         // Penalty to TT move history on MultiCut
                         self.tt_move_history.update(-396 - 102 * depth);
 
-                        if !(*ss).in_check && value > (*ss).static_eval {
-                            let bonus = ((value - (*ss).static_eval) * 704 / 1024)
+                        if !ss.in_check && value > ss.static_eval {
+                            let bonus = ((value - ss.static_eval) * 704 / 1024)
                                 .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                            self.update_correction_history(pos, ss, 1098 * bonus / 1024);
+                            self.update_correction_history(pos, ss.as_ref(), 1098 * bonus / 1024);
                         }
 
                         return value;
@@ -2441,7 +2613,7 @@ impl Worker {
                 };
 
                 // Step 17. Make the move
-                self.do_move(pos, move_, gives_check, capture, ss);
+                self.do_move(pos, move_, gives_check, capture, &mut ss);
 
                 // Add extension
                 new_depth += extension;
@@ -2449,7 +2621,7 @@ impl Worker {
                 // Step 18. Compute and apply late moves reductions/extensions (LMR)
                 if pv_node || depth > 1 {
                     // Decrease reduction for PvNodes
-                    if (*ss).tt_pv {
+                    if ss.tt_pv {
                         r -= 3188
                             + pv_node as i32 * 986
                             + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
@@ -2471,10 +2643,9 @@ impl Worker {
                     }
 
                     // Increase reduction if next ply has a lot of fail high
-                    if (*ss.offset(1)).cutoff_cnt > 1 {
-                        r += 257
-                            + 1061 * ((*ss.offset(1)).cutoff_cnt > 2) as i32
-                            + 1154 * all_node as i32;
+                    if ss.get(1).cutoff_cnt > 1 {
+                        r +=
+                            257 + 1061 * (ss.get(1).cutoff_cnt > 2) as i32 + 1154 * all_node as i32;
                     }
                     // For first picked move (ttMove) reduce reduction
                     else if move_ == tt_data.mv {
@@ -2482,12 +2653,12 @@ impl Worker {
                     }
 
                     if capture {
-                        (*ss).stat_score = (973 * piece_value(pos.captured_piece())
-                            + 124 * (**(*ss).capture_entry.entry(&self.capture_history)) as i32)
+                        ss.stat_score = (973 * piece_value(pos.captured_piece())
+                            + 124 * (**ss.capture_entry.entry(&self.capture_history)) as i32)
                             / 128;
                     } else {
                         // SAFETY: us is 0 or 1, raw() is u16, moved_piece is Piece, to_sq is Square
-                        (*ss).stat_score = {
+                        ss.stat_score = {
                             (2236
                                 * self
                                     .main_history
@@ -2509,7 +2680,7 @@ impl Worker {
                     }
 
                     // Decrease/increase reduction for moves with a good/bad history
-                    r -= (*ss).stat_score * 429 / 4096;
+                    r -= ss.stat_score * 429 / 4096;
 
                     // Reduce less aggressively in loose alpha windows.
                     if !capture && !is_decisive(alpha) {
@@ -2535,16 +2706,12 @@ impl Worker {
                     // reduction is negative, we allow this move a limited search extension
                     // beyond the first move depth. To avoid search explosion, extensions
                     // are not allowed deep, relative to root_depth, in the search tree.
-                    let extension_cap = if (*ss).ply < 2 * self.root_depth {
-                        2
-                    } else {
-                        0
-                    };
+                    let extension_cap = if ss.ply < 2 * self.root_depth { 2 } else { 0 };
                     let d = max(1, new_depth + min(-r / 1024, extension_cap)) + pv_node as i32;
 
-                    (*ss).reduction = new_depth - d;
-                    value = -self.search::<NonPV>(pos, ss.offset(1), -(alpha + 1), -alpha, d, true);
-                    (*ss).reduction = 0;
+                    ss.reduction = new_depth - d;
+                    value = -self.search::<NonPV>(pos, ss.next(), -(alpha + 1), -alpha, d, true);
+                    ss.reduction = 0;
 
                     if value > alpha {
                         // Adjust full-depth search based on LMR results
@@ -2558,7 +2725,7 @@ impl Worker {
                         if new_depth > d {
                             value = -self.search::<NonPV>(
                                 pos,
-                                ss.offset(1),
+                                ss.next(),
                                 -(alpha + 1),
                                 -alpha,
                                 new_depth,
@@ -2566,7 +2733,12 @@ impl Worker {
                             );
                         }
 
-                        self.update_continuation_histories(ss, moved_piece, move_.to_sq(), 1305);
+                        self.update_continuation_histories(
+                            ss.as_ref(),
+                            moved_piece,
+                            move_.to_sq(),
+                            1305,
+                        );
                     }
                 }
                 // Step 19. Full-depth search when LMR is skipped
@@ -2578,7 +2750,7 @@ impl Worker {
 
                     value = -self.search::<NonPV>(
                         pos,
-                        ss.offset(1),
+                        ss.next(),
                         -(alpha + 1),
                         -alpha,
                         new_depth - (r > 5114) as i32 - (r > 5309 && new_depth > 2) as i32,
@@ -2591,8 +2763,8 @@ impl Worker {
                 // or after a fail high, otherwise let the parent node fail low with
                 // value <= alpha and try another move.
                 if pv_node && (move_count == 1 || value > alpha) {
-                    (*ss.offset(1)).pv = pv_ptr;
-                    (*(*ss.offset(1)).pv) = Move::none();
+                    ss.get_mut(1).pv = pv_ptr;
+                    (*ss.get(1).pv) = Move::none();
 
                     // Extend one-move PVs and TT moves that would dive into qsearch.
                     // Decisive score handling improves mate finding and retrograde analysis.
@@ -2607,7 +2779,7 @@ impl Worker {
                         new_depth = max(new_depth, 1);
                     }
 
-                    value = -self.search::<PV>(pos, ss.offset(1), -beta, -alpha, new_depth, false);
+                    value = -self.search::<PV>(pos, ss.next(), -beta, -alpha, new_depth, false);
                 }
 
                 // Step 21. Undo move
@@ -2639,14 +2811,8 @@ impl Worker {
 
                     // PV move or new best move?
                     if move_count == 1 || value > alpha {
-                        debug_assert!(!(*ss.offset(1)).pv.is_null());
-                        rm.update_pv(
-                            value,
-                            alpha,
-                            beta,
-                            self.sel_depth,
-                            pv_slice((*ss.offset(1)).pv),
-                        );
+                        debug_assert!(!ss.get(1).pv.is_null());
+                        rm.update_pv(value, alpha, beta, self.sel_depth, pv_slice(ss.get(1).pv));
 
                         // We record how often the best move has been changed in each iteration.
                         // This information is used for time management. In MultiPV mode,
@@ -2666,7 +2832,7 @@ impl Worker {
 
                 // Check for new best value
                 let inc = (value == best_value
-                    && (*ss).ply + 2 >= self.root_depth
+                    && ss.ply + 2 >= self.root_depth
                     && (self.counters.nodes.load(Ordering::Relaxed) & 14) == 0
                     && !is_win(value.abs() + 1)) as i32;
 
@@ -2677,7 +2843,7 @@ impl Worker {
                         best_move = move_;
 
                         if pv_node && !root_node {
-                            update_pv((*ss).pv, move_, (*ss.offset(1)).pv);
+                            update_pv(ss.pv, move_, ss.get(1).pv);
                         }
 
                         if value < beta {
@@ -2690,7 +2856,7 @@ impl Worker {
                             alpha = value; // Update alpha here!
                         } else {
                             // (*Scaler) Infrequent and small updates scale well
-                            (*ss).cutoff_cnt += ((extension < 2) || pv_node) as i32;
+                            ss.cutoff_cnt += ((extension < 2) || pv_node) as i32;
                             break; // Fail high
                         }
                     }
@@ -2712,7 +2878,7 @@ impl Worker {
             // Step 23. Check for mate and stalemate, otherwise update bestmove/countermove stats
             debug_assert!(
                 move_count > 0
-                    || (*ss).in_check
+                    || ss.in_check
                     || excluded_move != Move::none()
                     || generate(pos, GenType::All).is_empty()
             );
@@ -2728,20 +2894,20 @@ impl Worker {
             if move_count == 0 {
                 best_value = if excluded_move != Move::none() {
                     alpha
-                } else if (*ss).in_check {
-                    mated_in((*ss).ply)
+                } else if ss.in_check {
+                    mated_in(ss.ply)
                 } else {
                     VALUE_DRAW
                 };
             } else if best_move != Move::none() {
                 self.update_all_stats(
                     pos,
-                    ss,
+                    ss.as_ref(),
                     best_move,
                     prev_sq,
                     &quiets_searched,
                     &captures_searched,
-                    depth + (!(*ss).in_check && (*ss).static_eval <= best_value) as i32,
+                    depth + (!ss.in_check && ss.static_eval <= best_value) as i32,
                     tt_data.mv,
                 );
                 if !pv_node {
@@ -2750,15 +2916,12 @@ impl Worker {
                 }
             } else if !prior_capture && let Some(prev_sq) = prev_sq {
                 let mut bonus_scale = -235;
-                bonus_scale -= (*ss.offset(-1)).stat_score / 109;
+                bonus_scale -= ss.get(-1).stat_score / 109;
                 bonus_scale += min(59 * depth, 431);
-                bonus_scale += 200 * ((*ss.offset(-1)).move_count > 8) as i32;
-                bonus_scale +=
-                    152 * (!(*ss).in_check && best_value <= (*ss).static_eval - 111) as i32;
+                bonus_scale += 200 * (ss.get(-1).move_count > 8) as i32;
+                bonus_scale += 152 * (!ss.in_check && best_value <= ss.static_eval - 111) as i32;
                 bonus_scale += 153
-                    * (!(*ss.offset(-1)).in_check
-                        && best_value <= -(*ss.offset(-1)).static_eval - 64)
-                        as i32;
+                    * (!ss.get(-1).in_check && best_value <= -ss.get(-1).static_eval - 64) as i32;
 
                 bonus_scale = max(bonus_scale, 0);
 
@@ -2767,7 +2930,7 @@ impl Worker {
                 let scaled_bonus = min(148 * depth - 83, 1217) * bonus_scale;
 
                 self.update_continuation_histories(
-                    ss.offset(-1),
+                    ss.as_ref().offset(-1),
                     pos.piece_on(prev_sq),
                     prev_sq,
                     scaled_bonus * 286 / 16384,
@@ -2777,12 +2940,12 @@ impl Worker {
                 {
                     self.main_history
                         .get_unchecked_mut(!us as usize)
-                        .get_unchecked_mut((*ss.offset(-1)).current_move.raw() as usize)
+                        .get_unchecked_mut(ss.get(-1).current_move.raw() as usize)
                         .update(scaled_bonus * 212 / 32768);
                 }
 
                 if piece_type(pos.piece_on(prev_sq)) != PieceType::Pawn
-                    && (*ss.offset(-1)).current_move.move_type() != MoveType::Promotion
+                    && ss.get(-1).current_move.move_type() != MoveType::Promotion
                 {
                     // SAFETY: piece is 0-15, square is 0-63
                     {
@@ -2798,7 +2961,7 @@ impl Worker {
                 // Bonus for prior capture countermove that caused the fail low
                 debug_assert!(prior_capture);
 
-                (*ss.offset(-1))
+                ss.get(-1)
                     .capture_entry
                     .entry_mut(&mut self.capture_history)
                     .update(847);
@@ -2809,7 +2972,7 @@ impl Worker {
             }
 
             if best_value <= alpha {
-                (*ss).tt_pv = (*ss).tt_pv || (*ss.offset(-1)).tt_pv;
+                ss.tt_pv = ss.tt_pv || ss.get(-1).tt_pv;
             }
 
             // Write to transposition table
@@ -2818,8 +2981,8 @@ impl Worker {
             if excluded_move == Move::none() && !(root_node && self.pv_idx > 0) {
                 tt_writer.write(
                     pos_key,
-                    value_to_tt(best_value, (*ss).ply),
-                    (*ss).tt_pv,
+                    value_to_tt(best_value, ss.ply),
+                    ss.tt_pv,
                     if best_value >= beta {
                         Bound::LOWER
                     } else if pv_node && best_move != Move::none() {
@@ -2840,16 +3003,16 @@ impl Worker {
 
             // Adjust correction history if the best move is not a capture
             // and the error direction matches whether we are above/below bounds.
-            if !(*ss).in_check
+            if !ss.in_check
                 && !(best_move != Move::none() && pos.capture(best_move))
-                && (best_value > (*ss).static_eval) == (best_move != Move::none())
+                && (best_value > ss.static_eval) == (best_move != Move::none())
             {
-                let bonus = ((best_value - (*ss).static_eval)
+                let bonus = ((best_value - ss.static_eval)
                     * depth
                     * (if best_move != Move::none() { 12 } else { 19 })
                     / 128)
                     .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                self.update_correction_history(pos, ss, 1057 * bonus / 1024);
+                self.update_correction_history(pos, ss.as_ref(), 1057 * bonus / 1024);
             }
 
             debug_assert!(best_value > -VALUE_INFINITE && best_value < VALUE_INFINITE);
@@ -2863,7 +3026,7 @@ impl Worker {
     fn qsearch<NT: NodeType>(
         &mut self,
         pos: &mut Position,
-        ss: *mut Stack,
+        mut ss: StackCursor<'_>,
         mut alpha: Value,
         beta: Value,
     ) -> Value {
@@ -2879,7 +3042,7 @@ impl Worker {
         unsafe {
             // Check for upcoming repetition
             // Check if we have an upcoming move that draws by repetition
-            if alpha < VALUE_DRAW && pos.upcoming_repetition((*ss).ply) {
+            if alpha < VALUE_DRAW && pos.upcoming_repetition(ss.ply) {
                 alpha = value_draw(self.counters.nodes.load(Ordering::Relaxed));
                 if alpha >= beta {
                     return alpha;
@@ -2900,30 +3063,30 @@ impl Worker {
 
             // Step 1. Initialize node
             if pv_node {
-                (*ss.offset(1)).pv = pv_ptr;
-                (*(*ss).pv) = Move::none();
+                ss.get_mut(1).pv = pv_ptr;
+                (*ss.pv) = Move::none();
             }
 
             best_move = Move::none();
-            (*ss).in_check = pos.checkers() != 0;
+            ss.in_check = pos.checkers() != 0;
             move_count = 0;
 
             // Update selective depth
             // Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
-            if pv_node && self.sel_depth < (*ss).ply + 1 {
-                self.sel_depth = (*ss).ply + 1;
+            if pv_node && self.sel_depth < ss.ply + 1 {
+                self.sel_depth = ss.ply + 1;
             }
 
             // Step 2. Check for an immediate draw or maximum ply reached
-            if pos.is_draw((*ss).ply) || (*ss).ply >= MAX_PLY {
-                return if (*ss).ply >= MAX_PLY && !(*ss).in_check {
+            if pos.is_draw(ss.ply) || ss.ply >= MAX_PLY {
+                return if ss.ply >= MAX_PLY && !ss.in_check {
                     self.evaluate(pos)
                 } else {
                     VALUE_DRAW
                 };
             }
 
-            debug_assert!(0 <= (*ss).ply && (*ss).ply < MAX_PLY);
+            debug_assert!(0 <= ss.ply && ss.ply < MAX_PLY);
 
             // Step 3. Transposition table lookup
             let pos_key: Key = pos.key();
@@ -2931,8 +3094,8 @@ impl Worker {
 
             debug_assert!(tt_hit || (tt_data.mv == Move::none() && tt_data.value == VALUE_NONE));
 
-            (*ss).tt_hit = tt_hit;
-            tt_data.value = value_from_tt(tt_data.value, (*ss).ply, pos.rule50_count());
+            ss.tt_hit = tt_hit;
+            tt_data.value = value_from_tt(tt_data.value, ss.ply, pos.rule50_count());
 
             // TT cutoff
             if !pv_node
@@ -2951,11 +3114,11 @@ impl Worker {
 
             // Step 4. Static evaluation
             let mut unadjusted_static_eval = VALUE_NONE;
-            if (*ss).in_check {
+            if ss.in_check {
                 best_value = -VALUE_INFINITE;
                 futility_base = -VALUE_INFINITE;
             } else {
-                let correction_value = self.correction_value(pos, ss);
+                let correction_value = self.correction_value(pos, ss.as_ref());
 
                 // Never assume anything about values stored in TT
                 unadjusted_static_eval = if tt_hit && is_valid(tt_data.eval) {
@@ -2963,17 +3126,16 @@ impl Worker {
                 } else {
                     self.evaluate(pos)
                 };
-                (*ss).static_eval =
-                    to_corrected_static_eval(unadjusted_static_eval, correction_value);
+                ss.static_eval = to_corrected_static_eval(unadjusted_static_eval, correction_value);
 
                 // ttValue can be used as a better position evaluation
                 best_value = if tt_hit
-                    && supports_eval_adjustment(&tt_data, (*ss).static_eval)
+                    && supports_eval_adjustment(&tt_data, ss.static_eval)
                     && !is_decisive(tt_data.value)
                 {
                     tt_data.value
                 } else {
-                    (*ss).static_eval
+                    ss.static_eval
                 };
 
                 // Stand pat
@@ -2981,7 +3143,7 @@ impl Worker {
                     debug_assert!(!is_decisive(best_value));
                     best_value = (478 * best_value + 546 * beta) / 1024;
 
-                    if !(*ss).tt_hit {
+                    if !ss.tt_hit {
                         tt_writer.write(
                             pos_key,
                             VALUE_NONE,
@@ -3000,23 +3162,22 @@ impl Worker {
                     alpha = best_value;
                 }
 
-                futility_base = (*ss).static_eval + 316;
+                futility_base = ss.static_eval + 316;
             }
 
             // qsearch uses a single continuation-history element
-            let cont_hist_ptrs: [*const PieceToHistory; 1] =
-                [(*ss.offset(-1)).continuation_history];
+            let cont_hist_ptrs: [*const PieceToHistory; 1] = [ss.get(-1).continuation_history];
 
             // Convert raw pointers to references - use fixed array instead of Vec
             let cont_hist: [&PieceToHistory; 1] = { [&*cont_hist_ptrs[0]] };
 
-            let prev_sq = if (*ss.offset(-1)).current_move.is_ok() {
-                Some((*ss.offset(-1)).current_move.to_sq())
+            let prev_sq = if ss.get(-1).current_move.is_ok() {
+                Some(ss.get(-1).current_move.to_sq())
             } else {
                 None
             };
 
-            let mut mp = MovePicker::new_main(pos, tt_data.mv, DEPTH_QS, (*ss).ply);
+            let mut mp = MovePicker::new_main(pos, tt_data.mv, DEPTH_QS, ss.ply);
 
             // Step 5. Loop through moves
             loop {
@@ -3075,9 +3236,9 @@ impl Worker {
                 }
 
                 // Step 7. Make and search move
-                self.do_move(pos, move_, gives_check, capture, ss);
+                self.do_move(pos, move_, gives_check, capture, &mut ss);
 
-                value = -self.qsearch::<NT>(pos, ss.offset(1), -beta, -alpha);
+                value = -self.qsearch::<NT>(pos, ss.next(), -beta, -alpha);
 
                 self.undo_move(pos, move_);
 
@@ -3091,7 +3252,7 @@ impl Worker {
                         best_move = move_;
 
                         if pv_node {
-                            update_pv((*ss).pv, move_, (*ss.offset(1)).pv);
+                            update_pv(ss.pv, move_, ss.get(1).pv);
                         }
 
                         if value < beta {
@@ -3107,9 +3268,9 @@ impl Worker {
             // All legal moves have been searched. A special case: if we are in check
             // and no legal moves were found, it is checkmate.
             if move_count == 0 {
-                if (*ss).in_check {
+                if ss.in_check {
                     debug_assert!(generate(pos, GenType::All).is_empty());
-                    return mated_in((*ss).ply); // Plies to mate from the root
+                    return mated_in(ss.ply); // Plies to mate from the root
                 }
 
                 // Only check for stalemate under specific conditions
@@ -3135,7 +3296,7 @@ impl Worker {
             // Write to transposition table
             tt_writer.write(
                 pos_key,
-                value_to_tt(best_value, (*ss).ply),
+                value_to_tt(best_value, ss.ply),
                 tt_data.is_pv,
                 if best_value >= beta {
                     Bound::LOWER
@@ -3163,7 +3324,7 @@ impl Worker {
         mv: Move,
         gives_check: bool,
         capture: bool,
-        ss: *mut Stack,
+        ss: &mut StackCursor<'_>,
     ) {
         // prefetch_key does not model castling, en passant or promotion keys
         // exactly. The correction-history prefetches below have the same
@@ -3172,31 +3333,23 @@ impl Worker {
 
         let moved_pc = pos.moved_piece(mv);
 
-        // SAFETY: `ss` is non-null and a valid Stack entry with at least 5 entries before it (7 padding entries at ply 0);
-        // the correction-history pointers of ss-1/-3/-5 target retained Cell entries set by an ancestor's do_move,
-        // and moved_pc < 16, to < 64 index the [PIECE_NB][SQUARE_NB] table (prefetch only).
-        unsafe {
+        // Prefetch continuation correction history entries for ss-1/-3/-5.
+        {
             let to = mv.to_sq() as usize;
-            let prev1 = (*ss.offset(-1)).continuation_correction_history;
-            let prev3 = (*ss.offset(-3)).continuation_correction_history;
-            let prev5 = (*ss.offset(-5)).continuation_correction_history;
+            let prev1 = ss.get(-1).continuation_correction_history;
+            let prev3 = ss.get(-3).continuation_correction_history;
+            let prev5 = ss.get(-5).continuation_correction_history;
             crate::misc::prefetch(
-                self.continuation_correction_entry(prev1)
-                    .get_unchecked(moved_pc as usize)
-                    .get_unchecked(to) as *const _,
+                &self.continuation_correction_entry(prev1)[moved_pc as usize][to] as *const _,
             );
             crate::misc::prefetch(
-                self.continuation_correction_entry(prev3)
-                    .get_unchecked(moved_pc as usize)
-                    .get_unchecked(to) as *const _,
+                &self.continuation_correction_entry(prev3)[moved_pc as usize][to] as *const _,
             );
             crate::misc::prefetch(
-                self.continuation_correction_entry(prev5)
-                    .get_unchecked(moved_pc as usize)
-                    .get_unchecked(to) as *const _,
+                &self.continuation_correction_entry(prev5)[moved_pc as usize][to] as *const _,
             );
             if capture {
-                (*ss).capture_entry = CaptureIndex::new(pos, mv, pos.threats_by(ALL_PIECES));
+                ss.capture_entry = CaptureIndex::new(pos, mv, pos.threats_by(ALL_PIECES));
             }
         }
 
@@ -3210,10 +3363,6 @@ impl Worker {
         // SF18: `accumulatorStack.push(pos)` hands back the `Dirties` aggregate
         // (dirty piece, dirty threats and, since SFNNv16, the dirty pawn pairs)
         // that `Position::do_move` fills in as it makes the move.
-        // The raw pointer dance keeps the `&mut self` borrow from `push()` from
-        // conflicting with the shared continuation-history reads below; the
-        // pointed-to `Dirties` lives inside `self.accumulator_stack` and is not
-        // moved by anything in this function.
         // SAFETY: `push` requires its `Dirties` to be filled before the next evaluation; that is
         // the `do_move_internal` call right below, the only `push` in the engine.
         let dirties: *mut Dirties = unsafe { self.accumulator_stack.push(pos) };
@@ -3228,14 +3377,8 @@ impl Worker {
         // `do_move_internal` has no history parameter, so do it here.
         {
             let shared = &self.shared_state.shared_histories;
-            // SAFETY: moved_pc < PIECE_NB and to < SQUARE_NB index the [PIECE_NB][SQUARE_NB]
-            // pawn-history entry (the pointer is only prefetched, never dereferenced).
-            let pawn_slot = unsafe {
-                shared
-                    .pawn_entry(pos)
-                    .get_unchecked(moved_pc as usize)
-                    .get_unchecked(mv.to_sq() as usize) as *const _
-            };
+            let pawn_slot =
+                &shared.pawn_entry(pos)[moved_pc as usize][mv.to_sq() as usize] as *const _;
             crate::misc::prefetch(pawn_slot);
             crate::misc::prefetch(shared.pawn_correction_entry(pos) as *const _);
             crate::misc::prefetch(shared.minor_piece_correction_entry(pos) as *const _);
@@ -3243,44 +3386,24 @@ impl Worker {
             crate::misc::prefetch(shared.nonpawn_correction_entry_black(pos) as *const _);
         }
 
-        // SAFETY: `ss` is non-null and a valid Stack entry (see above); in_check/capture are bool (0/1), moved_pc < 16 and
-        // to < 64 index the history tables, whose pointers stay valid as they live in shared state / this worker.
-        unsafe {
-            (*ss).current_move = mv;
-            // SAFETY: in_check is bool (0-1), capture is bool (0-1), piece is 0-15, square is 0-63
-            (*ss).continuation_history =
-                self.continuation_history()
-                    .get_unchecked((*ss).in_check as usize)
-                    .get_unchecked(capture as usize)
-                    .get_unchecked(moved_pc as usize)
-                    .get_unchecked(mv.to_sq() as usize) as *const _;
-            (*ss).continuation_correction_history =
-                self.continuation_correction_history
-                    .get_unchecked(moved_pc as usize)
-                    .get_unchecked(mv.to_sq() as usize) as *const _;
-        }
+        ss.current_move = mv;
+        let in_check = ss.in_check as usize;
+        ss.continuation_history = &self.continuation_history()[in_check][capture as usize]
+            [moved_pc as usize][mv.to_sq() as usize] as *const _;
+        ss.continuation_correction_history = &self.continuation_correction_history
+            [moved_pc as usize][mv.to_sq() as usize]
+            as *const _;
     }
 
     #[inline(always)]
-    /// # Safety
-    /// `ss` must be a valid Stack entry of the current search with the padding/ancestor entries before it (see the SAFETY note in the body).
-    unsafe fn do_null_move(&mut self, pos: &mut Position, ss: *mut Stack) {
+    fn do_null_move(&mut self, pos: &mut Position, ss: &mut StackCursor<'_>) {
         // SAFETY: the caller only makes a null move when not in check.
         unsafe { pos.do_null_move() };
-        // SAFETY: `ss` is a valid Stack entry (the caller's node); the indices are 0 or NO_PIECE (< PIECE_NB), in bounds of
-        // the history tables, which outlive the stack.
-        unsafe {
-            (*ss).current_move = Move::null();
-            // SAFETY: indices are all 0 or NO_PIECE (valid piece index)
-            (*ss).continuation_history = self
-                .continuation_history()
-                .get_unchecked(0)
-                .get_unchecked(0)
-                .get_unchecked(NO_PIECE as usize)
-                .get_unchecked(0) as *const _;
-            (*ss).continuation_correction_history =
-                &self.continuation_correction_history[NO_PIECE as usize][0];
-        }
+        ss.current_move = Move::null();
+        ss.continuation_history =
+            &self.continuation_history()[0][0][NO_PIECE as usize][0] as *const _;
+        ss.continuation_correction_history =
+            &self.continuation_correction_history[NO_PIECE as usize][0];
     }
 
     #[inline(always)]
@@ -3331,163 +3454,99 @@ impl Worker {
     /// (*Scaler) All tuned parameters at time controls shorter than
     /// optimized for require verifications at longer time controls.
     #[inline(always)]
-    /// # Safety
-    /// `ss` must be a valid Stack entry of the current search with the padding/ancestor entries before it (see the SAFETY note in the body).
-    unsafe fn correction_value(&self, pos: &Position, ss: *const Stack) -> Value {
-        // SAFETY: `ss` is a valid Stack entry with at least 6 entries before it (7 padding entries at ply 0); the
-        // correction-history indices of ss-2/-4/-6 are sentinels or set by ancestors' do_move;
-        // pc < 16 / sq < 64 index the [PIECE_NB][SQUARE_NB] tables.
-        unsafe {
-            let m = (*ss.offset(-1)).current_move;
-            let shared = &self.shared_state.shared_histories;
+    fn correction_value(&self, pos: &Position, ss: StackRef<'_>) -> Value {
+        let m = ss.get(-1).current_move;
+        let shared = &self.shared_state.shared_histories;
 
-            // Read from the shared correction histories
-            let queens_exist = usize::from(pos.pieces_pt::<{ PieceType::Queen as u8 }>() != 0);
-            let pcv = shared.pawn_correction_entry(pos).pawn[queens_exist].get() as i32;
-            let micv = shared.minor_piece_correction_entry(pos).minor.get() as i32;
-            let wnpcv = shared
-                .nonpawn_correction_entry_white(pos)
-                .non_pawn_white
+        // Read from the shared correction histories
+        let queens_exist = usize::from(pos.pieces_pt::<{ PieceType::Queen as u8 }>() != 0);
+        let pcv = shared.pawn_correction_entry(pos).pawn[queens_exist].get() as i32;
+        let micv = shared.minor_piece_correction_entry(pos).minor.get() as i32;
+        let wnpcv = shared
+            .nonpawn_correction_entry_white(pos)
+            .non_pawn_white
+            .get() as i32;
+        let bnpcv = shared
+            .nonpawn_correction_entry_black(pos)
+            .non_pawn_black
+            .get() as i32;
+
+        // Add 2-, 4- and 6-ply continuation correction history terms (weights 8335, 8337, 6237);
+        // when there is no previous move the constant 76511 is used instead (matches C++).
+        // Note: continuation correction history stays per-worker.
+        let cntcv = if m.is_ok() {
+            let pc = pos.piece_on(m.to_sq()) as usize;
+            let sq = m.to_sq() as usize;
+            let cnt2 = self
+                .continuation_correction_entry(ss.get(-2).continuation_correction_history)[pc][sq]
                 .get() as i32;
-            let bnpcv = shared
-                .nonpawn_correction_entry_black(pos)
-                .non_pawn_black
+            let cnt4 = self
+                .continuation_correction_entry(ss.get(-4).continuation_correction_history)[pc][sq]
                 .get() as i32;
+            let cnt6 = self
+                .continuation_correction_entry(ss.get(-6).continuation_correction_history)[pc][sq]
+                .get() as i32;
+            8335 * cnt2 + 8337 * cnt4 + 6237 * cnt6
+        } else {
+            76511
+        };
 
-            // Add 2-, 4- and 6-ply continuation correction history terms (weights 8335, 8337, 6237);
-            // when there is no previous move the constant 76511 is used instead (matches C++).
-            // Note: continuation correction history stays per-worker.
-            // SAFETY: pc is Piece (0-15), sq is Square (0-63)
-            let cntcv = if m.is_ok() {
-                let pc = pos.piece_on(m.to_sq()) as usize;
-                let sq = m.to_sq() as usize;
-                let cnt2 = self
-                    .continuation_correction_entry((*ss.offset(-2)).continuation_correction_history)
-                    .get_unchecked(pc)
-                    .get_unchecked(sq)
-                    .get() as i32;
-                let cnt4 = self
-                    .continuation_correction_entry((*ss.offset(-4)).continuation_correction_history)
-                    .get_unchecked(pc)
-                    .get_unchecked(sq)
-                    .get() as i32;
-                let cnt6 = self
-                    .continuation_correction_entry((*ss.offset(-6)).continuation_correction_history)
-                    .get_unchecked(pc)
-                    .get_unchecked(sq)
-                    .get() as i32;
-                8335 * cnt2 + 8337 * cnt4 + 6237 * cnt6
-            } else {
-                76511
-            };
-
-            14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv
-        }
+        14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv
     }
 
     // Update correction history
     // NOT inlined to match C++ (update_correction_history is a separate function call)
     #[inline(never)]
-    /// # Safety
-    /// `ss` must be a valid Stack entry of the current search with the padding/ancestor entries before it (see the SAFETY note in the body).
-    unsafe fn update_correction_history(&mut self, pos: &Position, ss: *const Stack, bonus: i32) {
-        // SAFETY: same invariants as `correction_value`: `ss` has 6 valid entries before it, pc < 16, sq < 64.
-        // Only the continuation correction tables are per-worker, and no other reference to them is live here.
-        unsafe {
-            let m = (*ss.offset(-1)).current_move;
-            let shared = &self.shared_state.shared_histories;
+    fn update_correction_history(&mut self, pos: &Position, ss: StackRef<'_>, bonus: i32) {
+        let m = ss.get(-1).current_move;
+        let shared = &self.shared_state.shared_histories;
 
-            const NON_PAWN_WEIGHT: i32 = 179;
+        const NON_PAWN_WEIGHT: i32 = 179;
 
-            // Use shared correction histories with atomic updates
-            let queens_exist = usize::from(pos.pieces_pt::<{ PieceType::Queen as u8 }>() != 0);
-            shared.pawn_correction_entry(pos).pawn[queens_exist].update(bonus);
-            shared
-                .minor_piece_correction_entry(pos)
-                .minor
-                .update(bonus * 144 / 128);
-            shared
-                .nonpawn_correction_entry_white(pos)
-                .non_pawn_white
-                .update(bonus * NON_PAWN_WEIGHT / 128);
-            shared
-                .nonpawn_correction_entry_black(pos)
-                .non_pawn_black
-                .update(bonus * NON_PAWN_WEIGHT / 128);
+        // Use shared correction histories with atomic updates
+        let queens_exist = usize::from(pos.pieces_pt::<{ PieceType::Queen as u8 }>() != 0);
+        shared.pawn_correction_entry(pos).pawn[queens_exist].update(bonus);
+        shared
+            .minor_piece_correction_entry(pos)
+            .minor
+            .update(bonus * 144 / 128);
+        shared
+            .nonpawn_correction_entry_white(pos)
+            .non_pawn_white
+            .update(bonus * NON_PAWN_WEIGHT / 128);
+        shared
+            .nonpawn_correction_entry_black(pos)
+            .non_pawn_black
+            .update(bonus * NON_PAWN_WEIGHT / 128);
 
-            // Continuation correction history remains per-worker
-            // SAFETY: pc is Piece (0-15), sq is Square (0-63)
-            if m.is_ok() {
-                let pc = pos.piece_on(m.to_sq()) as usize;
-                let sq = m.to_sq() as usize;
-                self.continuation_correction_entry(
-                    (*ss.offset(-2)).continuation_correction_history,
-                )
-                .get_unchecked(pc)
-                .get_unchecked(sq)
+        // Continuation correction history remains per-worker
+        if m.is_ok() {
+            let pc = pos.piece_on(m.to_sq()) as usize;
+            let sq = m.to_sq() as usize;
+            self.continuation_correction_entry(ss.get(-2).continuation_correction_history)[pc][sq]
                 .update(bonus * 124 / 128);
-                self.continuation_correction_entry(
-                    (*ss.offset(-4)).continuation_correction_history,
-                )
-                .get_unchecked(pc)
-                .get_unchecked(sq)
+            self.continuation_correction_entry(ss.get(-4).continuation_correction_history)[pc][sq]
                 .update(bonus * 70 / 128);
-                self.continuation_correction_entry(
-                    (*ss.offset(-6)).continuation_correction_history,
-                )
-                .get_unchecked(pc)
-                .get_unchecked(sq)
+            self.continuation_correction_entry(ss.get(-6).continuation_correction_history)[pc][sq]
                 .update(bonus * 32 / 128);
-            }
         }
     }
 
     // Update quiet move histories - matches C++ search.cpp
     #[inline(always)]
-    /// # Safety
-    /// `ss` must be a valid Stack entry of the current search with the padding/ancestor entries before it (see the SAFETY note in the body).
-    unsafe fn update_quiet_histories(
-        &mut self,
-        pos: &Position,
-        ss: *const Stack,
-        mv: Move,
-        bonus: i32,
-    ) {
-        // SAFETY: us is 0 or 1 and raw() is a u16 (tables are [2][65536]); ply is checked < LOW_PLY_HISTORY_SIZE; piece < 16
-        // and to < 64 for the pawn entry; `ss` is a valid Stack entry.
-        unsafe {
-            let us = pos.side_to_move();
-            // SAFETY: us is 0 or 1, raw() is u16 (0-65535)
-            self.main_history
-                .get_unchecked_mut(us as usize)
-                .get_unchecked_mut(mv.raw() as usize)
-                .update(bonus);
+    fn update_quiet_histories(&mut self, pos: &Position, ss: StackRef<'_>, mv: Move, bonus: i32) {
+        let us = pos.side_to_move();
+        self.main_history[us as usize][mv.raw() as usize].update(bonus);
 
-            // SAFETY: ply is checked < LOW_PLY_HISTORY_SIZE, raw() is u16
-            if (*ss).ply < LOW_PLY_HISTORY_SIZE as i32 {
-                self.low_ply_history
-                    .get_unchecked_mut((*ss).ply as usize)
-                    .get_unchecked_mut(mv.raw() as usize)
-                    .update(bonus * 734 / 1024);
-            }
-
-            self.update_continuation_histories(
-                ss,
-                pos.moved_piece(mv),
-                mv.to_sq(),
-                bonus * 795 / 1024,
-            );
-
-            // SAFETY: piece is 0-15, square is 0-63
-            {
-                self.shared_state
-                    .shared_histories
-                    .pawn_entry(pos)
-                    .get_unchecked(pos.moved_piece(mv) as usize)
-                    .get_unchecked(mv.to_sq() as usize)
-                    .update(bonus * if bonus > -5 { 1056 } else { 423 } / 1024);
-            }
+        if ss.ply < LOW_PLY_HISTORY_SIZE as i32 {
+            self.low_ply_history[ss.ply as usize][mv.raw() as usize].update(bonus * 734 / 1024);
         }
+
+        self.update_continuation_histories(ss, pos.moved_piece(mv), mv.to_sq(), bonus * 795 / 1024);
+
+        self.shared_state.shared_histories.pawn_entry(pos)[pos.moved_piece(mv) as usize]
+            [mv.to_sq() as usize]
+            .update(bonus * if bonus > -5 { 1056 } else { 423 } / 1024);
     }
 
     // Update continuation histories
@@ -3497,37 +3556,31 @@ impl Worker {
     #[inline(never)]
     fn update_continuation_histories(
         &mut self,
-        ss: *const Stack,
+        ss: StackRef<'_>,
         pc: Piece,
         to: Square,
         bonus: i32,
     ) {
-        // SAFETY: `ss` has 6 valid entries before it (7 padding entries at ply 0), only entries with `current_move.is_ok()`
-        // are used, and their `continuation_history` pointers were set by do_move/do_null_move into tables that
-        // outlive the stack; pc < 16 and to < 64. Atomic history updates use shared references.
-        unsafe {
-            const CONTHIST_BONUSES: [(usize, i32); 5] =
-                [(1, 511), (2, 345), (3, 151), (4, 257), (6, 203)];
+        const CONTHIST_BONUSES: [(usize, i32); 5] =
+            [(1, 511), (2, 345), (3, 151), (4, 257), (6, 203)];
 
-            // Multipliers for positive history consistency
-            const CMHC_MULTIPLIERS: [i32; 6] = [95, 98, 113, 108, 123, 119];
-            let mut positive_count: usize = 0;
+        // Multipliers for positive history consistency
+        const CMHC_MULTIPLIERS: [i32; 6] = [95, 98, 113, 108, 123, 119];
+        let mut positive_count: usize = 0;
 
-            for &(i, weight) in &CONTHIST_BONUSES {
-                if (*ss).in_check && i > 2 {
-                    break;
+        for &(i, weight) in &CONTHIST_BONUSES {
+            if ss.in_check && i > 2 {
+                break;
+            }
+            let prev = ss.get(-(i as isize));
+            if prev.current_move.is_ok() {
+                // SAFETY: `continuation_history` points into `SharedHistories`, which outlives the search stack.
+                let entry = unsafe { &(*prev.continuation_history)[pc as usize][to as usize] };
+                if entry.get() > 0 {
+                    positive_count += 1;
                 }
-                if (*ss.offset(-(i as isize))).current_move.is_ok() {
-                    // SAFETY: pc is Piece (0-15), to is Square (0-63)
-                    let entry = (*(*ss.offset(-(i as isize))).continuation_history)
-                        .get_unchecked(pc as usize)
-                        .get_unchecked(to as usize);
-                    if entry.get() > 0 {
-                        positive_count += 1;
-                    }
-                    let multiplier = CMHC_MULTIPLIERS[positive_count];
-                    entry.update((bonus * weight * multiplier / 65536) + 73 * (i < 2) as i32);
-                }
+                let multiplier = CMHC_MULTIPLIERS[positive_count];
+                entry.update((bonus * weight * multiplier / 65536) + 73 * (i < 2) as i32);
             }
         }
     }
@@ -3539,7 +3592,7 @@ impl Worker {
     fn update_all_stats(
         &mut self,
         pos: &Position,
-        ss: *const Stack,
+        ss: StackRef<'_>,
         best_move: Move,
         prev_sq: Option<Square>,
         quiets_searched: &SearchedList,
@@ -3547,59 +3600,54 @@ impl Worker {
         depth: Depth,
         tt_move: Move,
     ) {
-        // SAFETY: `ss` is a valid Stack entry with 1 entry before it; the history tables are indexed by moved/captured piece
-        // (< 16), square (< 64) and PieceType (< 8); `ss-1` is passed on, and its reads down to ss-7 are covered by the 7 padding entries.
-        unsafe {
-            let threats = pos.threats_by(ALL_PIECES);
+        let threats = pos.threats_by(ALL_PIECES);
 
-            let mut bonus = min(133 * depth - 85, 1379)
-                + 378 * (best_move == tt_move) as i32
-                + 38 * (*ss.offset(-1)).stat_score / 1024;
-            let malus = min(968 * depth - 235, 2244);
+        let mut bonus = min(133 * depth - 85, 1379)
+            + 378 * (best_move == tt_move) as i32
+            + 38 * ss.get(-1).stat_score / 1024;
+        let malus = min(968 * depth - 235, 2244);
 
-            // Important: don't remove the cast to a 64-bit number, else the
-            // multiplication can overflow on 32-bit platforms which would change
-            // the bench signature.
-            bonus += ((bonus as u64)
-                .wrapping_mul((quiets_searched.len() + captures_searched.len()) as u64)
-                / 256) as i32;
+        // Important: don't remove the cast to a 64-bit number, else the
+        // multiplication can overflow on 32-bit platforms which would change
+        // the bench signature.
+        bonus += ((bonus as u64)
+            .wrapping_mul((quiets_searched.len() + captures_searched.len()) as u64)
+            / 256) as i32;
 
-            if !pos.capture_stage(best_move) {
-                self.update_quiet_histories(pos, ss, best_move, bonus * 903 / 1024);
+        if !pos.capture_stage(best_move) {
+            self.update_quiet_histories(pos, ss, best_move, bonus * 903 / 1024);
 
-                // Decrease stats for all non-best quiet moves
-                let mut actual_malus = malus * 1168 / 1024;
-                for &mv in quiets_searched.into_iter() {
-                    actual_malus = actual_malus * 922 / 1024;
-                    self.update_quiet_histories(pos, ss, mv, -actual_malus);
-                }
-            } else {
-                // Increase stats for the best move in case it was a capture move
-                CaptureIndex::new(pos, best_move, threats)
-                    .entry_mut(&mut self.capture_history)
-                    .update(bonus * 1423 / 1024);
+            // Decrease stats for all non-best quiet moves
+            let mut actual_malus = malus * 1168 / 1024;
+            for &mv in quiets_searched.into_iter() {
+                actual_malus = actual_malus * 922 / 1024;
+                self.update_quiet_histories(pos, ss, mv, -actual_malus);
             }
+        } else {
+            // Increase stats for the best move in case it was a capture move
+            CaptureIndex::new(pos, best_move, threats)
+                .entry_mut(&mut self.capture_history)
+                .update(bonus * 1423 / 1024);
+        }
 
-            // Extra penalty for a quiet early move that was not a TT move in the
-            // previous ply when it gets refuted.
-            if (*ss.offset(-1)).move_count == 1 + (*ss.offset(-1)).tt_hit as i32
-                && pos.captured_piece() == NO_PIECE
-            {
-                let prev_sq = prev_sq.expect("a searched quiet move has a destination");
-                self.update_continuation_histories(
-                    ss.offset(-1),
-                    pos.piece_on(prev_sq),
-                    prev_sq,
-                    -malus * 704 / 1024,
-                );
-            }
+        // Extra penalty for a quiet early move that was not a TT move in the
+        // previous ply when it gets refuted.
+        if ss.get(-1).move_count == 1 + ss.get(-1).tt_hit as i32 && pos.captured_piece() == NO_PIECE
+        {
+            let prev_sq = prev_sq.expect("a searched quiet move has a destination");
+            self.update_continuation_histories(
+                ss.offset(-1),
+                pos.piece_on(prev_sq),
+                prev_sq,
+                -malus * 704 / 1024,
+            );
+        }
 
-            // Decrease stats for all non-best capture moves
-            for &mv in captures_searched {
-                CaptureIndex::new(pos, mv, threats)
-                    .entry_mut(&mut self.capture_history)
-                    .update(-malus * 1380 / 1024);
-            }
+        // Decrease stats for all non-best capture moves
+        for &mv in captures_searched {
+            CaptureIndex::new(pos, mv, threats)
+                .entry_mut(&mut self.capture_history)
+                .update(-malus * 1380 / 1024);
         }
     }
 

@@ -185,13 +185,12 @@ struct PairsData {
     blocks_num: u32,
     sizeof_block: usize,
     span: usize,
-    lowest_sym: *const Sym,
-    block_length: *const u16,
+    lowest_sym: Vec<Sym>,
+    block_length_range: core::ops::Range<usize>,
     block_length_size: u32,
-    sparse_index: *const SparseEntry,
+    sparse_index_range: core::ops::Range<usize>,
     sparse_index_size: usize,
-    data: *const u8,
-    data_end: *const u8,
+    data_range: core::ops::Range<usize>,
     base64: Vec<u64>,
     symlen: Vec<u8>,
     btree_storage: Vec<LR>,
@@ -200,14 +199,6 @@ struct PairsData {
     group_len: [i32; TBPIECES + 1],
     map_idx: [u16; 4],
 }
-
-// SAFETY: PairsData's raw pointers target the read-only file mapping owned by the same TBTable,
-// and move together with it; no thread-affine resource is held.
-unsafe impl Send for PairsData {}
-// SAFETY: PairsData has no interior mutability. Its raw pointers point into the read-only file
-// mapping owned by the same TBTable, and are only written during table setup with exclusive
-// access before OnceLock publication; shared access is read-only.
-unsafe impl Sync for PairsData {}
 
 impl Default for PairsData {
     fn default() -> Self {
@@ -218,13 +209,12 @@ impl Default for PairsData {
             blocks_num: 0,
             sizeof_block: 0,
             span: 0,
-            lowest_sym: ptr::null(),
-            block_length: ptr::null(),
+            lowest_sym: Vec::new(),
+            block_length_range: 0..0,
             block_length_size: 0,
-            sparse_index: ptr::null(),
+            sparse_index_range: 0..0,
             sparse_index_size: 0,
-            data: ptr::null(),
-            data_end: ptr::null(),
+            data_range: 0..0,
             base64: Vec::new(),
             symlen: Vec::new(),
             btree_storage: Vec::new(),
@@ -256,6 +246,10 @@ impl MappedFile {
 
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.map
     }
 }
 
@@ -736,58 +730,6 @@ fn dtz_before_zeroing(wdl: WDLScore) -> i32 {
     }
 }
 
-/// Plain unsigned integers that can be decoded from raw file bytes.
-trait FileInt: Copy {
-    /// Read a little-endian value from `p`.
-    ///
-    /// # Safety
-    /// `p` must be valid for reads of `size_of::<Self>()` bytes; no alignment is required.
-    unsafe fn read_le(p: *const u8) -> Self;
-    /// Read a big-endian value from `p`. Same contract as `read_le`.
-    unsafe fn read_be(p: *const u8) -> Self;
-}
-
-macro_rules! impl_file_int {
-    ($($t:ty),*) => {$(
-        impl FileInt for $t {
-            #[inline(always)]
-            unsafe fn read_le(p: *const u8) -> Self {
-                // SAFETY: the caller guarantees `p` is readable for size_of::<$t>() bytes;
-                // read_unaligned has no alignment requirement and every bit pattern is valid.
-                <$t>::from_le(unsafe { p.cast::<$t>().read_unaligned() })
-            }
-            #[inline(always)]
-            unsafe fn read_be(p: *const u8) -> Self {
-                // SAFETY: as for read_le.
-                <$t>::from_be(unsafe { p.cast::<$t>().read_unaligned() })
-            }
-        }
-    )*};
-}
-impl_file_int!(u16, u32, u64);
-
-/// Read a little-endian integer from raw file memory.
-///
-/// # Safety
-/// `addr` must be valid for reads of `size_of::<T>()` bytes (callers establish this with `fits`
-/// against the mapping end, or by indexing an element already known to be in bounds). Alignment
-/// is not required.
-#[inline(always)]
-unsafe fn number_le<T: FileInt>(addr: *const u8) -> T {
-    // SAFETY: forwarded caller contract.
-    unsafe { T::read_le(addr) }
-}
-
-/// Read a big-endian integer from raw file memory. Same contract as `number_le`.
-///
-/// # Safety
-/// See `number_le`.
-#[inline(always)]
-unsafe fn number_be<T: FileInt>(addr: *const u8) -> T {
-    // SAFETY: forwarded caller contract.
-    unsafe { T::read_be(addr) }
-}
-
 /// View the file bytes in `[data, end)` as a slice.
 ///
 /// # Safety
@@ -799,17 +741,6 @@ unsafe fn file_slice<'a>(data: *const u8, end: *const u8) -> Option<&'a [u8]> {
     let len = (end as usize).checked_sub(data as usize)?;
     // SAFETY: the caller guarantees `len` bytes from `data` are readable and live.
     Some(unsafe { core::slice::from_raw_parts(data, len) })
-}
-
-/// Check that `count` objects of `stride` bytes starting at `p` fit before
-/// `end`. All pointers passed here refer to the same memory mapping.
-fn fits(p: *const u8, count: usize, stride: usize, end: *const u8) -> bool {
-    if (p as usize) > (end as usize) {
-        return false;
-    }
-
-    let room = end as usize - p as usize;
-    count == 0 || stride <= room / count
 }
 
 // Decompression function
@@ -828,8 +759,7 @@ fn fits(p: *const u8, count: usize, stride: usize, end: *const u8) -> bool {
 /// Huffman codes are the same for all blocks in the table. A non-symmetric pawnless TB file
 /// will have one table for wtm and one for btm, a TB file with pawns will have tables per
 /// file a,b,c,d also, in this case, one set for wtm and one for btm.
-fn decompress_pairs(d: &PairsData, idx: u64) -> i32 {
-    // Special case for single value
+fn decompress_pairs(d: &PairsData, mapping: &[u8], idx: u64) -> i32 {
     // Special case where all table positions store the same value
     if d.flags & TBFlag::SingleValue as u8 != 0 {
         return d.min_sym_len as i32;
@@ -838,156 +768,154 @@ fn decompress_pairs(d: &PairsData, idx: u64) -> i32 {
     if d.span == 0
         || d.block_length_size == 0
         || d.blocks_num == 0
-        || d.sparse_index.is_null()
-        || d.block_length.is_null()
-        || d.data.is_null()
-        || d.data_end.is_null()
+        || d.sparse_index_range.is_empty()
+        || d.block_length_range.is_empty()
+        || d.data_range.is_empty()
     {
         return 0;
     }
 
-    // SAFETY: Every pointer here was bounds-checked at load time against the mapping end
-    // (set_sizes, set_table_pointers, via `fits` and checked arithmetic), and entries are only
-    // probed while `base_address` is non-null, i.e. the mapping is alive. Indices stay in range:
-    // `k` < sparse_index_size is checked; `block` is clamped below block_length_size and every step
-    // keeps it there, and `block` < blocks_num is checked before `data + block * sizeof_block` is
-    // used (and re-checked with `fits`); `len` < base64.len() bounds lowest_sym; every symbol index
-    // is masked or compared against SYM_COUNT, the length of btree_storage. Reads are bytewise via
-    // number_le/number_be.
-    unsafe {
-        // Find the block containing our index
-        let k = (idx / d.span as u64) as usize;
-        if k >= d.sparse_index_size {
-            return 0;
-        }
+    let Some(sparse_bytes) = mapping.get(d.sparse_index_range.clone()) else {
+        return 0;
+    };
+    let Some(block_length_bytes) = mapping.get(d.block_length_range.clone()) else {
+        return 0;
+    };
+    let Some(data_bytes) = mapping.get(d.data_range.clone()) else {
+        return 0;
+    };
 
-        let sparse = &*d.sparse_index.add(k);
-        let mut block = number_le::<u32>(sparse.block.as_ptr()) as usize;
-        let mut offset = number_le::<u16>(sparse.offset.as_ptr()) as i32;
-
-        // Now compute the difference idx - I(k). From the definition of k, we know that
-        //
-        // idx = k * d->span + idx % d->span    (2)
-        //
-        // So from (1) and (2) we can compute idx - I(K):
-        let diff = (idx % d.span as u64) as i32 - (d.span / 2) as i32;
-        offset += diff;
-
-        let block_length = |block: usize| -> i32 {
-            number_le::<u16>(d.block_length.add(block) as *const u8) as i32
-        };
-
-        if block >= d.block_length_size as usize {
-            block = d.block_length_size as usize - 1;
-        }
-        // Find the correct block
-        while offset < 0 && block > 0 {
-            block -= 1;
-            offset += block_length(block) + 1;
-        }
-
-        while offset > block_length(block) && block + 1 < d.block_length_size as usize {
-            offset -= block_length(block) + 1;
-            block += 1;
-        }
-        if offset < 0 || offset > block_length(block) || block >= d.blocks_num as usize {
-            return 0;
-        }
-
-        // Get the data pointer
-        let block_offset = match block.checked_mul(d.sizeof_block) {
-            Some(offset) => offset,
-            None => return 0,
-        };
-        // May lie outside the mapping for a corrupt `blocks_num`; `fits()` below bounds-checks
-        // it before any read, so only address arithmetic is done here.
-        let block_ptr = d.data.wrapping_add(block_offset);
-        // Finally, we find the start address of our block of canonical Huffman symbols
-        if !fits(block_ptr, 1, d.sizeof_block, d.data_end) {
-            return 0;
-        }
-
-        // Read and decode the Huffman symbols
-        if !fits(block_ptr, 8, 1, d.data_end) {
-            return 0;
-        }
-        let mut buf64 = number_be::<u64>(block_ptr);
-        let mut next_ptr = block_ptr.add(8);
-        let mut buf64_size = 64;
-
-        let sym = loop {
-            let mut len = 0;
-
-            // Find symbol length
-            // Now get the symbol length. For any symbol s64 of length l right-padded
-            // to 64 bits we know that d->base64[l-1] >= s64 >= d->base64[l] so we
-            // can find the symbol length iterating through base64[].
-            while len < d.base64.len() && buf64 < d.base64[len] {
-                len += 1;
-            }
-            if len >= d.base64.len() {
-                return 0;
-            }
-
-            // Decode symbol
-            // All the symbols of a given length are consecutive integers (numerical
-            // sequence property), so we can compute the offset of our symbol of
-            // length len, stored at the beginning of buf64.
-            let mut sym = ((buf64 - d.base64[len]) >> (64 - len - d.min_sym_len as usize)) as Sym;
-            sym = sym.wrapping_add(number_le::<Sym>(d.lowest_sym.add(len) as *const u8))
-                & (SYM_COUNT as Sym - 1);
-
-            // Check if we found our value
-            // If our offset is within the number of values represented by symbol sym,
-            // we are done.
-            if offset < d.symlen[sym as usize] as i32 + 1 {
-                break sym;
-            }
-
-            // Continue searching
-            // ...otherwise update the offset and continue to iterate
-            offset -= d.symlen[sym as usize] as i32 + 1;
-            let real_len = len + d.min_sym_len as usize;
-            buf64 <<= real_len;
-            buf64_size -= real_len;
-
-            if buf64_size <= 32 {
-                buf64_size += 32;
-                if !fits(next_ptr, 4, 1, d.data_end) {
-                    return 0;
-                }
-                buf64 |= (number_be::<u32>(next_ptr) as u64) << (64 - buf64_size);
-                next_ptr = next_ptr.add(4);
-            }
-        };
-
-        // Expand the symbol recursively
-        let mut current_sym = sym;
-        while d.symlen[current_sym as usize] > 0 {
-            let lr = &d.btree_storage[current_sym as usize];
-            let left = lr.get_left();
-            if left as usize >= SYM_COUNT {
-                return 0;
-            }
-
-            // If a symbol contains 36 sub-symbols (d->symlen[sym] + 1 = 36) and
-            // expands in a pair (d->symlen[left] = 23, d->symlen[right] = 11), then
-            // we know that, for instance, the tenth value (offset = 10) will be on
-            // the left side because in Recursive Pairing child symbols are adjacent.
-            if offset < d.symlen[left as usize] as i32 + 1 {
-                current_sym = left;
-            } else {
-                offset -= d.symlen[left as usize] as i32 + 1;
-                current_sym = lr.get_right();
-                if current_sym as usize >= SYM_COUNT {
-                    return 0;
-                }
-            }
-        }
-
-        let final_lr = &d.btree_storage[current_sym as usize];
-        final_lr.get_left() as i32
+    // Find the block containing our index
+    let k = (idx / d.span as u64) as usize;
+    if k >= d.sparse_index_size {
+        return 0;
     }
+
+    let sparse_off = k * core::mem::size_of::<SparseEntry>();
+    let Some(sparse) = sparse_bytes.get(sparse_off..sparse_off + 6) else {
+        return 0;
+    };
+    let mut block = u32::from_le_bytes([sparse[0], sparse[1], sparse[2], sparse[3]]) as usize;
+    let mut offset = u16::from_le_bytes([sparse[4], sparse[5]]) as i32;
+
+    // Now compute the difference idx - I(k). From the definition of k, we know that
+    //
+    // idx = k * d->span + idx % d->span    (2)
+    //
+    // So from (1) and (2) we can compute idx - I(K):
+    let diff = (idx % d.span as u64) as i32 - (d.span / 2) as i32;
+    offset += diff;
+
+    let block_length = |b: usize| -> i32 {
+        let off = b * 2;
+        u16::from_le_bytes([block_length_bytes[off], block_length_bytes[off + 1]]) as i32
+    };
+
+    if block >= d.block_length_size as usize {
+        block = d.block_length_size as usize - 1;
+    }
+    // Find the correct block
+    while offset < 0 && block > 0 {
+        block -= 1;
+        offset += block_length(block) + 1;
+    }
+
+    while offset > block_length(block) && block + 1 < d.block_length_size as usize {
+        offset -= block_length(block) + 1;
+        block += 1;
+    }
+    if offset < 0 || offset > block_length(block) || block >= d.blocks_num as usize {
+        return 0;
+    }
+
+    // Finally, we find the start address of our block of canonical Huffman symbols
+    let Some(block_offset) = block.checked_mul(d.sizeof_block) else {
+        return 0;
+    };
+    if block_offset
+        .checked_add(d.sizeof_block)
+        .is_none_or(|end| end > data_bytes.len())
+    {
+        return 0;
+    }
+    let Some(head) = data_bytes.get(block_offset..block_offset + 8) else {
+        return 0;
+    };
+    let mut buf64 = u64::from_be_bytes(head.try_into().unwrap());
+    let mut next_off = block_offset + 8;
+    let mut buf64_size = 64;
+
+    let sym = loop {
+        let mut len = 0;
+
+        // Find symbol length
+        // Now get the symbol length. For any symbol s64 of length l right-padded
+        // to 64 bits we know that d->base64[l-1] >= s64 >= d->base64[l] so we
+        // can find the symbol length iterating through base64[].
+        while len < d.base64.len() && buf64 < d.base64[len] {
+            len += 1;
+        }
+        if len >= d.base64.len() {
+            return 0;
+        }
+
+        // Decode symbol
+        // All the symbols of a given length are consecutive integers (numerical
+        // sequence property), so we can compute the offset of our symbol of
+        // length len, stored at the beginning of buf64.
+        let mut sym = ((buf64 - d.base64[len]) >> (64 - len - d.min_sym_len as usize)) as Sym;
+        sym = sym.wrapping_add(d.lowest_sym[len]) & (SYM_COUNT as Sym - 1);
+
+        // Check if we found our value
+        // If our offset is within the number of values represented by symbol sym,
+        // we are done.
+        if offset < d.symlen[sym as usize] as i32 + 1 {
+            break sym;
+        }
+
+        // Continue searching
+        // ...otherwise update the offset and continue to iterate
+        offset -= d.symlen[sym as usize] as i32 + 1;
+        let real_len = len + d.min_sym_len as usize;
+        buf64 <<= real_len;
+        buf64_size -= real_len;
+
+        if buf64_size <= 32 {
+            buf64_size += 32;
+            let Some(word) = data_bytes.get(next_off..next_off + 4) else {
+                return 0;
+            };
+            buf64 |= (u32::from_be_bytes(word.try_into().unwrap()) as u64) << (64 - buf64_size);
+            next_off += 4;
+        }
+    };
+
+    // Expand the symbol recursively
+    let mut current_sym = sym;
+    while d.symlen[current_sym as usize] > 0 {
+        let lr = &d.btree_storage[current_sym as usize];
+        let left = lr.get_left();
+        if left as usize >= SYM_COUNT {
+            return 0;
+        }
+
+        // If a symbol contains 36 sub-symbols (d->symlen[sym] + 1 = 36) and
+        // expands in a pair (d->symlen[left] = 23, d->symlen[right] = 11), then
+        // we know that, for instance, the tenth value (offset = 10) will be on
+        // the left side because in Recursive Pairing child symbols are adjacent.
+        if offset < d.symlen[left as usize] as i32 + 1 {
+            current_sym = left;
+        } else {
+            offset -= d.symlen[left as usize] as i32 + 1;
+            current_sym = lr.get_right();
+            if current_sym as usize >= SYM_COUNT {
+                return 0;
+            }
+        }
+    }
+
+    let final_lr = &d.btree_storage[current_sym as usize];
+    final_lr.get_left() as i32
 }
 
 // WDL-specific mapping
@@ -1215,7 +1143,11 @@ where
     };
 
     // Decompress and return score
-    let value = decompress_pairs(d, idx);
+    let mapping = entry
+        .mapping
+        .as_deref()
+        .map_or(&[][..], MappedFile::as_slice);
+    let value = decompress_pairs(d, mapping, idx);
     map_fn(entry, tb_file, value, wdl)
 }
 
@@ -1488,7 +1420,7 @@ fn map_table_wdl(entry: &mut TBTable<0>, pos: &Position, paths: &str) -> bool {
             return false;
         }
     };
-    if !set_table_pointers(entry, tail, end) {
+    if !set_table_pointers(entry, entry.base_address, tail, end) {
         entry.base_address = ptr::null_mut();
         return false;
     }
@@ -1538,7 +1470,7 @@ fn map_table_dtz(entry: &mut TBTable<1>, pos: &Position, paths: &str) -> bool {
             return false;
         }
     };
-    if !set_table_pointers(entry, tail, end) {
+    if !set_table_pointers(entry, entry.base_address, tail, end) {
         entry.base_address = ptr::null_mut();
         return false;
     }
@@ -1691,79 +1623,89 @@ fn set_table<const TYPE: usize>(
 /// pairs data. Port of the tail of C++ `set` (tbprobe.cpp).
 fn set_table_pointers<const TYPE: usize>(
     entry: &mut TBTable<TYPE>,
-    mut data: *const u8,
+    base: *const u8,
+    data: *const u8,
     end: *const u8,
 ) -> bool {
-    // SAFETY: Each `data.add(bytes)` is preceded by `fits(data, bytes, 1, end)` with checked
-    // multiplication, so every pointer stored in PairsData lies within [mapping, end]. They are
-    // only dereferenced under the same bounds in decompress_pairs; SparseEntry is packed (alignment
-    // 1) and the u16 data is read bytewise.
-    unsafe {
-        let sides = if TYPE == 0 && entry.key != entry.key2 {
-            2
-        } else {
-            1
-        };
-        let max_file = if entry.has_pawns { 3usize } else { 0usize };
-
-        for f in 0..=max_file {
-            for i in 0..sides {
-                let d = entry.get_mut(i, f);
-                let bytes = match d
-                    .sparse_index_size
-                    .checked_mul(core::mem::size_of::<SparseEntry>())
-                {
-                    Some(bytes) => bytes,
-                    None => return false,
-                };
-                if !fits(data, bytes, 1, end) {
-                    return false;
-                }
-                d.sparse_index = data as *const SparseEntry;
-                data = data.add(bytes);
-            }
-        }
-
-        for f in 0..=max_file {
-            for i in 0..sides {
-                let d = entry.get_mut(i, f);
-                let bytes =
-                    match (d.block_length_size as usize).checked_mul(core::mem::size_of::<u16>()) {
-                        Some(bytes) => bytes,
-                        None => return false,
-                    };
-                if !fits(data, bytes, 1, end) {
-                    return false;
-                }
-                d.block_length = data as *const u16;
-                data = data.add(bytes);
-            }
-        }
-
-        for f in 0..=max_file {
-            for i in 0..sides {
-                // 64 byte alignment
-                let pad = data.align_offset(64);
-                if pad == usize::MAX || !fits(data, pad, 1, end) {
-                    return false;
-                }
-                data = data.add(pad);
-                let d = entry.get_mut(i, f);
-                let bytes = match (d.blocks_num as usize).checked_mul(d.sizeof_block) {
-                    Some(bytes) => bytes,
-                    None => return false,
-                };
-                if !fits(data, bytes, 1, end) {
-                    return false;
-                }
-                d.data = data;
-                data = data.add(bytes);
-                d.data_end = data;
-            }
-        }
-
-        true
+    let base_addr = base as usize;
+    let data_addr = data as usize;
+    let end_addr = end as usize;
+    if base.is_null() || data_addr < base_addr || end_addr < data_addr {
+        return false;
     }
+    let total_len = end_addr - base_addr;
+    let mut offset = data_addr - base_addr;
+
+    let sides = if TYPE == 0 && entry.key != entry.key2 {
+        2
+    } else {
+        1
+    };
+    let max_file = if entry.has_pawns { 3usize } else { 0usize };
+
+    for f in 0..=max_file {
+        for i in 0..sides {
+            let d = entry.get_mut(i, f);
+            let Some(bytes) = d
+                .sparse_index_size
+                .checked_mul(core::mem::size_of::<SparseEntry>())
+            else {
+                return false;
+            };
+            let Some(next) = offset.checked_add(bytes) else {
+                return false;
+            };
+            if next > total_len {
+                return false;
+            }
+            d.sparse_index_range = offset..next;
+            offset = next;
+        }
+    }
+
+    for f in 0..=max_file {
+        for i in 0..sides {
+            let d = entry.get_mut(i, f);
+            let Some(bytes) =
+                (d.block_length_size as usize).checked_mul(core::mem::size_of::<u16>())
+            else {
+                return false;
+            };
+            let Some(next) = offset.checked_add(bytes) else {
+                return false;
+            };
+            if next > total_len {
+                return false;
+            }
+            d.block_length_range = offset..next;
+            offset = next;
+        }
+    }
+
+    for f in 0..=max_file {
+        for i in 0..sides {
+            // 64-byte alignment (mmap base is page-aligned, so offset alignment == address alignment)
+            let aligned = (offset + 63) & !63;
+            if aligned > total_len {
+                return false;
+            }
+            offset = aligned;
+            let d = entry.get_mut(i, f);
+            let Some(bytes) = (d.blocks_num as usize).checked_mul(d.sizeof_block) else {
+                return false;
+            };
+            let Some(next) = offset.checked_add(bytes) else {
+                return false;
+            };
+            if next > total_len {
+                return false;
+            }
+            d.data_range = offset..next;
+            offset = next;
+        }
+    }
+
+    true
 }
 
 /// Build the `.rtbw`/`.rtbz` filename for `pos`, matching C++ `mapped`
@@ -1999,11 +1941,13 @@ fn set_sizes(d: &mut PairsData, data: *const u8, end: *const u8) -> Option<*cons
 
     let base64_size = (d.max_sym_len - d.min_sym_len + 1) as usize;
     let lowest = buf.get(pos..pos + base64_size * core::mem::size_of::<Sym>())?;
-    // Kept as a raw pointer for the hot path, which reads it with unaligned loads; the range
-    // was just bounds-checked.
-    d.lowest_sym = lowest.as_ptr().cast::<Sym>();
-    let lowest_sym =
-        |i: usize| -> u64 { Sym::from_le_bytes([lowest[2 * i], lowest[2 * i + 1]]) as u64 };
+    d.lowest_sym = lowest
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| Sym::from_le_bytes(chunk))
+        .collect();
+    let lowest_sym = |i: usize| -> u64 { d.lowest_sym[i] as u64 };
     d.base64 = vec![0u64; base64_size];
 
     // Canonical Huffman: longer codes have lower numeric values, so
