@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Sync search, evaluation, move ordering, and Syzygy root TB handling through
+  Stockfish `10aa82cd` (`0.3.0+sf.dev-20261220-10aa82cd`). The pinned network
+  remains `nn-f12a5c2e781c.nnue` and the default single-thread bench matches
+  C++ at 2,253,975 nodes.
+- Convert bitboard attack and geometry tables to compile-time `const fn`
+  statics, removing runtime initialization checks on hot attack paths.
+- Harden internal Rust safety and eliminate raw-pointer boilerplate across
+  `MovePicker`, `Position`'s `StateInfo` ring, `Search` `Stack` (`StackCursor`
+  / `StackRef`), `Syzygy` `PairsData`, `TranspositionTable`, `history`, and
+  `nnue::network`.
+
 ## 0.3.0
 
 - The version's build metadata names the Stockfish base, so this release is
