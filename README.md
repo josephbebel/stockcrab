@@ -10,12 +10,12 @@ Stockcrab is a derivative work of Stockfish and is distributed under the same li
 General Public License version 3 or later. All credit for the engine and its strength belongs to
 the [Stockfish developers](AUTHORS).
 
-The current reference is Stockfish `a7af0dc93bb5091a3b9096d169a8877c2a49383d` with
+The current reference is Stockfish `10aa82cd333ff871131e6f5f679ae766868ec93f` with
 `nn-f12a5c2e781c.nnue`. At Hash 16 and Threads 1, the depth-13 bench matches C++ at
 2,253,975 nodes and all 639 search records. [Upstream sync notes](docs/upstream-sync.md)
 
 The crate version follows semantic versioning for the Rust API. Its build metadata names the
-Stockfish base, as in `0.3.0+sf.dev-20261219-a7af0dc9`.
+Stockfish base, as in `0.3.0+sf.dev-20261220-10aa82cd`.
 
 ## Quickstart
 

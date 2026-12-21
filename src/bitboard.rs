@@ -21,15 +21,11 @@
 //! port keeps them in one module because Rust has no header/implementation
 //! split to mirror.
 //!
-//! Attack tables are initialized on first use or by an explicit [`init`] call.
-//! C++ builds the equivalents as `constexpr` data or in
-//! `Attacks::init()`.
+//! Attack tables are computed at compile time (`const fn` statics), mirroring
+//! C++'s `constexpr` tables with zero runtime initialization or hot-path checks.
 
 use crate::types::*;
 use core::cmp;
-use core::mem::MaybeUninit;
-use std::sync::Once;
-use std::sync::OnceLock;
 
 // Compile-time bitboard constants (files & ranks)
 
@@ -51,24 +47,66 @@ pub const RANK_6_BB: Bitboard = RANK_1_BB << (8 * 5);
 pub const RANK_7_BB: Bitboard = RANK_1_BB << (8 * 6);
 pub const RANK_8_BB: Bitboard = RANK_1_BB << (8 * 7);
 
-// Global tables - filled by `init()` once, then read-only
+// Compile-time lookup tables (C++ `constexpr` tables in bitboard.h / attacks.h)
 
-static POPCNT16: OnceLock<Box<[u8; 1 << 16]>> = OnceLock::new();
-static SQUARE_DISTANCE: OnceLock<Box<[[u8; SQUARE_NB]; SQUARE_NB]>> = OnceLock::new();
-static mut BETWEEN_BB_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; SQUARE_NB]> =
-    MaybeUninit::uninit();
-static mut LINE_BB_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; SQUARE_NB]> = MaybeUninit::uninit();
-static mut INVERSE_RAY_PASS_BB_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; SQUARE_NB]> =
-    MaybeUninit::uninit();
-// Built once at startup and addressed directly in the hot attack paths, as in
-// C++'s static `PseudoAttacks` table.
-static mut PSEUDO_ATTACKS_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; PIECE_TYPE_NB]> =
-    MaybeUninit::uninit();
-// Pawn attacks per colour and square: the counterpart of C++'s use of the first two rows of
-// `PseudoAttacks` (indexed by colour) for pawns, as a separate table because the port indexes
-// that one by `PieceType`.
-static mut PAWN_ATTACKS_STORAGE: MaybeUninit<[[Bitboard; SQUARE_NB]; COLOR_NB]> =
-    MaybeUninit::uninit();
+const fn build_square_distance() -> [[u8; SQUARE_NB]; SQUARE_NB] {
+    let mut dist = [[0u8; SQUARE_NB]; SQUARE_NB];
+    let mut s1 = 0usize;
+    while s1 < SQUARE_NB {
+        let mut s2 = 0usize;
+        while s2 < SQUARE_NB {
+            let df = (s1 % 8).abs_diff(s2 % 8);
+            let dr = (s1 / 8).abs_diff(s2 / 8);
+            dist[s1][s2] = if df > dr { df as u8 } else { dr as u8 };
+            s2 += 1;
+        }
+        s1 += 1;
+    }
+    dist
+}
+
+static SQUARE_DISTANCE: [[u8; SQUARE_NB]; SQUARE_NB] = build_square_distance();
+
+const fn safe_destination_idx(s: usize, step: i8) -> Bitboard {
+    let to = s as i8 + step;
+    if to >= 0 && to < 64 {
+        let t = to as usize;
+        let df = (s % 8).abs_diff(t % 8);
+        let dr = (s / 8).abs_diff(t / 8);
+        let dist = if df > dr { df } else { dr };
+        if dist <= 2 {
+            return 1u64 << t;
+        }
+    }
+    0
+}
+
+const fn sliding_attack_idx(is_rook: bool, sq: usize, occ: Bitboard) -> Bitboard {
+    let dirs = if is_rook {
+        [NORTH, SOUTH, EAST, WEST]
+    } else {
+        [NORTH_EAST, SOUTH_EAST, SOUTH_WEST, NORTH_WEST]
+    };
+    let mut attacks = 0u64;
+    let mut di = 0;
+    while di < 4 {
+        let d = dirs[di];
+        let mut s = sq;
+        loop {
+            let bb = safe_destination_idx(s, d);
+            if bb == 0 {
+                break;
+            }
+            s = (s as i8 + d) as usize;
+            attacks |= bb;
+            if (occ & bb) != 0 {
+                break;
+            }
+        }
+        di += 1;
+    }
+    attacks
+}
 
 // Sliding attacks by hyperbola quintessence,
 // see https://www.chessprogramming.org/Hyperbola_Quintessence
@@ -89,9 +127,139 @@ struct DualMagic {
 #[derive(Debug)]
 struct AlignedDualMagics([DualMagic; SQUARE_NB]);
 
-// Initialize once in `init()` and then keep the table at a fixed address so
-// the kernels can match C++'s direct `DualMagics[sq]` access.
-static mut DUAL_MAGICS_STORAGE: MaybeUninit<AlignedDualMagics> = MaybeUninit::uninit();
+const fn dual_line_mask_idx(sq: usize, first: Direction, second: Direction) -> Bitboard {
+    let dirs = [first, second];
+    let mut mask = 0u64;
+    let mut di = 0;
+    while di < 2 {
+        let d = dirs[di];
+        let mut current = sq;
+        loop {
+            let dest = safe_destination_idx(current, d);
+            if dest == 0 {
+                break;
+            }
+            mask |= dest;
+            current = dest.trailing_zeros() as usize;
+        }
+        di += 1;
+    }
+    mask
+}
+
+const fn build_dual_magics() -> AlignedDualMagics {
+    let mut entries = [DualMagic {
+        mask_diag: 0,
+        mask_antidiag: 0,
+        mask_file: 0,
+        square: 0,
+    }; SQUARE_NB];
+    let mut sq = 0;
+    while sq < SQUARE_NB {
+        entries[sq] = DualMagic {
+            mask_file: dual_line_mask_idx(sq, NORTH, SOUTH),
+            mask_diag: dual_line_mask_idx(sq, NORTH_EAST, SOUTH_WEST),
+            mask_antidiag: dual_line_mask_idx(sq, NORTH_WEST, SOUTH_EAST),
+            square: 1u64 << sq,
+        };
+        sq += 1;
+    }
+    AlignedDualMagics(entries)
+}
+
+static DUAL_MAGICS: AlignedDualMagics = build_dual_magics();
+
+const fn build_pseudo_attacks() -> [[Bitboard; SQUARE_NB]; PIECE_TYPE_NB] {
+    let mut pseudo = [[0u64; SQUARE_NB]; PIECE_TYPE_NB];
+    const KING_STEPS: [i8; 8] = [-9, -8, -7, -1, 1, 7, 8, 9];
+    const KNIGHT_STEPS: [i8; 8] = [-17, -15, -10, -6, 6, 10, 15, 17];
+    let mut s = 0;
+    while s < SQUARE_NB {
+        // The pawn slot is deliberately left empty; see `attacks_empty`.
+        let mut i = 0;
+        while i < 8 {
+            pseudo[PieceType::King as usize][s] |= safe_destination_idx(s, KING_STEPS[i]);
+            pseudo[PieceType::Knight as usize][s] |= safe_destination_idx(s, KNIGHT_STEPS[i]);
+            i += 1;
+        }
+        let b = sliding_attack_idx(false, s, 0);
+        let r = sliding_attack_idx(true, s, 0);
+        pseudo[PieceType::Bishop as usize][s] = b;
+        pseudo[PieceType::Rook as usize][s] = r;
+        pseudo[PieceType::Queen as usize][s] = b | r;
+        s += 1;
+    }
+    pseudo
+}
+
+// Built at compile time and addressed directly in the hot attack paths, as in
+// C++'s `constexpr` `PseudoAttacks` table.
+static PSEUDO_ATTACKS: [[Bitboard; SQUARE_NB]; PIECE_TYPE_NB] = build_pseudo_attacks();
+
+const fn build_pawn_attacks() -> [[Bitboard; SQUARE_NB]; COLOR_NB] {
+    let mut table = [[0u64; SQUARE_NB]; COLOR_NB];
+    let mut s = 0;
+    while s < SQUARE_NB {
+        let b = 1u64 << s;
+        table[Color::White as usize][s] = ((b & !FILE_A_BB) << 7) | ((b & !FILE_H_BB) << 9);
+        table[Color::Black as usize][s] = ((b & !FILE_A_BB) >> 9) | ((b & !FILE_H_BB) >> 7);
+        s += 1;
+    }
+    table
+}
+
+// Pawn attacks per colour and square: the counterpart of C++'s use of the first two rows of
+// `PseudoAttacks` (indexed by colour) for pawns, as a separate table because the port indexes
+// that one by `PieceType`.
+static PAWN_ATTACKS: [[Bitboard; SQUARE_NB]; COLOR_NB] = build_pawn_attacks();
+
+struct GeometryTables {
+    between: [[Bitboard; SQUARE_NB]; SQUARE_NB],
+    line: [[Bitboard; SQUARE_NB]; SQUARE_NB],
+    inverse_ray_pass: [[Bitboard; SQUARE_NB]; SQUARE_NB],
+}
+
+const fn build_geometry_tables() -> GeometryTables {
+    let mut between = [[0u64; SQUARE_NB]; SQUARE_NB];
+    let mut line = [[0u64; SQUARE_NB]; SQUARE_NB];
+    let mut inverse_ray_pass = [[0u64; SQUARE_NB]; SQUARE_NB];
+    let mut s1 = 0;
+    while s1 < SQUARE_NB {
+        let bb1 = 1u64 << s1;
+        let b1 = sliding_attack_idx(false, s1, 0);
+        let r1 = sliding_attack_idx(true, s1, 0);
+        let mut s2 = 0;
+        while s2 < SQUARE_NB {
+            let bb2 = 1u64 << s2;
+            let mut ln = 0;
+            let mut btw = 0;
+            let mut rp = 0;
+            if (b1 & bb2) != 0 {
+                let b2 = sliding_attack_idx(false, s2, 0);
+                ln = (b1 & b2) | bb1 | bb2;
+                btw = sliding_attack_idx(false, s1, bb2) & sliding_attack_idx(false, s2, bb1);
+                rp = b1 & (sliding_attack_idx(false, s2, bb1) | bb2);
+            } else if (r1 & bb2) != 0 {
+                let r2 = sliding_attack_idx(true, s2, 0);
+                ln = (r1 & r2) | bb1 | bb2;
+                btw = sliding_attack_idx(true, s1, bb2) & sliding_attack_idx(true, s2, bb1);
+                rp = r1 & (sliding_attack_idx(true, s2, bb1) | bb2);
+            }
+            between[s1][s2] = btw | bb2;
+            line[s1][s2] = ln;
+            inverse_ray_pass[s2][s1] = rp;
+            s2 += 1;
+        }
+        s1 += 1;
+    }
+    GeometryTables {
+        between,
+        line,
+        inverse_ray_pass,
+    }
+}
+
+static GEOMETRY_TABLES: GeometryTables = build_geometry_tables();
 
 const fn rank_attacks(file: usize, occupancy: usize) -> u8 {
     let mut attacks = 0u8;
@@ -136,24 +304,9 @@ const fn build_rank_attacks() -> [[u8; 8]; 64] {
 // attack set), yielding the 8-bit attack set on that rank
 static RANK_ATTACKS: [[u8; 8]; 64] = build_rank_attacks();
 
-static INIT_ONCE: Once = Once::new();
-
-#[inline(always)]
-fn ensure_initialized() {
-    if !INIT_ONCE.is_completed() {
-        init();
-    }
-}
-
 #[inline(always)]
 fn get_pseudo_attacks() -> &'static [[Bitboard; SQUARE_NB]; PIECE_TYPE_NB] {
-    ensure_initialized();
-    // SAFETY: `init()` writes the table before any game logic starts, and it
-    // remains immutable for the lifetime of the process.
-    unsafe {
-        &*core::ptr::addr_of!(PSEUDO_ATTACKS_STORAGE)
-            .cast::<[[Bitboard; SQUARE_NB]; PIECE_TYPE_NB]>()
-    }
+    &PSEUDO_ATTACKS
 }
 
 // Internal helpers
@@ -208,14 +361,7 @@ pub fn pawn_attacks(color: Color, b: Bitboard) -> Bitboard {
 /// This matches the C++ `attacks_bb<PAWN>`(square, color) function.
 #[inline(always)]
 pub fn pawn_attacks_from_square(sq: Square, color: Color) -> Bitboard {
-    ensure_initialized();
-    // SAFETY: `init()` fills the table before any reader runs; a Color is 0 or 1 and a Square is below 64, so both
-    // indices are in bounds.
-    unsafe {
-        *(*core::ptr::addr_of!(PAWN_ATTACKS_STORAGE).cast::<[[Bitboard; SQUARE_NB]; COLOR_NB]>())
-            .get_unchecked(color as usize)
-            .get_unchecked(sq as usize)
-    }
+    PAWN_ATTACKS[color as usize][sq as usize]
 }
 
 /// Returns the single (non-double) pawn push of the given color for the squares
@@ -254,32 +400,6 @@ pub fn pawn_pair_bb(s: Square) -> Bitboard {
     PAWN_PAIR_BB[s as usize]
 }
 
-/// Computes all sliding attacks for a piece (rook/bishop) given an occupancy.
-/// Stops at the first blocker or when off-board, with no wrap-around.
-fn sliding_attack(pt: PieceType, sq: Square, occ: Bitboard) -> Bitboard {
-    let mut attacks = 0;
-    // Four cardinal or diagonal directions
-    let dirs = if pt == PieceType::Rook {
-        &[NORTH, SOUTH, EAST, WEST]
-    } else {
-        &[NORTH_EAST, SOUTH_EAST, SOUTH_WEST, NORTH_WEST]
-    };
-    for &d in dirs {
-        // start from the square
-        let mut s = sq;
-        // step one square at a time, only while safe_destination says "in-bounds"
-        while safe_destination(s, d) != 0 {
-            s += d;
-            attacks |= square_bb(s);
-            // stop if we've hit an occupied square
-            if occ & square_bb(s) != 0 {
-                break;
-            }
-        }
-    }
-    attacks
-}
-
 /// Returns the bitboard of the target square for the given step from the given
 /// square. If the step is off the board, returns an empty bitboard.
 ///
@@ -287,190 +407,16 @@ fn sliding_attack(pt: PieceType, sq: Square, occ: Bitboard) -> Bitboard {
 /// into the opposite file. Mirrors C++ `safe_destination` (attacks.h).
 #[inline]
 fn safe_destination(s: Square, step: i8) -> Bitboard {
-    let to = s as i8 + step;
-    if (0..64).contains(&to) {
-        let t = Square::from(to as u8);
-        if SQUARE_DISTANCE.get().unwrap()[s as usize][t as usize] <= 2 {
-            return square_bb(t);
-        }
-    }
-    0
-}
-
-// Matches C++ `line_mask` (attacks.cpp), used by both hyperbola-quintessence variants.
-#[inline(always)]
-fn dual_line_mask(sq: Square, first: Direction, second: Direction) -> Bitboard {
-    let mut mask = 0u64;
-    for direction in [first, second] {
-        let mut current = sq;
-        loop {
-            let destination = safe_destination(current, direction);
-            if destination == 0 {
-                break;
-            }
-            mask |= destination;
-            current = Square::from(destination.trailing_zeros() as u8);
-        }
-    }
-    mask
-}
-
-fn build_dual_magics() -> AlignedDualMagics {
-    AlignedDualMagics(core::array::from_fn(|square| {
-        let sq = Square::from(square as u8);
-        DualMagic {
-            mask_file: dual_line_mask(sq, NORTH, SOUTH),
-            mask_diag: dual_line_mask(sq, NORTH_EAST, SOUTH_WEST),
-            mask_antidiag: dual_line_mask(sq, NORTH_WEST, SOUTH_EAST),
-            square: square_bb(sq),
-        }
-    }))
+    safe_destination_idx(s as usize, step)
 }
 
 #[inline(always)]
 fn get_dual_magics() -> &'static AlignedDualMagics {
-    ensure_initialized();
-    // SAFETY: `init()` writes the table before any game logic starts, and the
-    // storage remains immutable for the lifetime of the process.
-    unsafe { &*core::ptr::addr_of!(DUAL_MAGICS_STORAGE).cast::<AlignedDualMagics>() }
+    &DUAL_MAGICS
 }
 
-/// Builds empty-board pseudo-attacks for the non-pawn piece types, plus the between, line and
-/// ray-pass tables. Mirrors the C++ initialization loops.
-fn build_pseudo_and_between(
-    pseudo: &mut [[Bitboard; SQUARE_NB]; PIECE_TYPE_NB],
-    between: &mut [[Bitboard; SQUARE_NB]; SQUARE_NB],
-    line: &mut [[Bitboard; SQUARE_NB]; SQUARE_NB],
-    ray_pass: &mut [[Bitboard; SQUARE_NB]; SQUARE_NB],
-) {
-    for s1_u in 0u8..64 {
-        let s1 = Square::from(s1_u);
-        // The pawn slot is deliberately left empty; see `attacks_empty`.
-        //
-        // C++ reuses the first index of `PseudoAttacks` as a *colour* for pawns
-        // -- `PseudoAttacks[WHITE][s]` and `PseudoAttacks[BLACK][s]`
-        // (attacks.h) -- which works only because `WHITE`/`BLACK` are 0/1
-        // and no piece type occupies slot 0. That pun does not survive a port to
-        // typed indices, so pawn attacks are computed by `pawn_attacks()`
-        // instead of being tabulated here.
-        pseudo[PieceType::Pawn as usize][s1_u as usize] = 0;
-        // King moves
-        for &step in &[-9, -8, -7, -1, 1, 7, 8, 9] {
-            pseudo[PieceType::King as usize][s1_u as usize] |= safe_destination(s1, step);
-        }
-        // Knight moves
-        for &step in &[-17, -15, -10, -6, 6, 10, 15, 17] {
-            pseudo[PieceType::Knight as usize][s1_u as usize] |= safe_destination(s1, step);
-        }
-        // Bishop, Rook, Queen empty-board
-        pseudo[PieceType::Bishop as usize][s1_u as usize] =
-            sliding_attack(PieceType::Bishop, s1, 0);
-        pseudo[PieceType::Rook as usize][s1_u as usize] = sliding_attack(PieceType::Rook, s1, 0);
-        pseudo[PieceType::Queen as usize][s1_u as usize] = pseudo[PieceType::Bishop as usize]
-            [s1_u as usize]
-            | pseudo[PieceType::Rook as usize][s1_u as usize];
-        // Between/Line/RayPass tables
-        for s2_u in 0u8..64 {
-            let s2 = Square::from(s2_u);
-            let mut ln = 0;
-            let mut btw = 0;
-            let mut rp = 0;
-            for &pt in &[PieceType::Bishop, PieceType::Rook] {
-                if pseudo[pt as usize][s1_u as usize] & square_bb(s2) != 0 {
-                    ln = sliding_attack(pt, s1, 0) & sliding_attack(pt, s2, 0)
-                        | square_bb(s1)
-                        | square_bb(s2);
-                    btw = sliding_attack(pt, s1, square_bb(s2))
-                        & sliding_attack(pt, s2, square_bb(s1));
-                    // C++: RayPassBB[s1][s2] = attacks_bb(pt, s1, 0) & (attacks_bb(pt, s2, square_bb(s1)) | s2);
-                    rp = sliding_attack(pt, s1, 0)
-                        & (sliding_attack(pt, s2, square_bb(s1)) | square_bb(s2));
-                }
-            }
-            // C++ does: BetweenBB[s1][s2] = attacks_bb(pt, s1, square_bb(s2)) & attacks_bb(pt, s2, square_bb(s1));
-            //           BetweenBB[s1][s2] |= s2;
-            between[s1_u as usize][s2_u as usize] = btw | square_bb(s2);
-            line[s1_u as usize][s2_u as usize] = ln;
-            ray_pass[s2_u as usize][s1_u as usize] = rp;
-        }
-    }
-}
-
-/// Initializes various bitboard tables. Called at program startup.
-pub fn init() {
-    INIT_ONCE.call_once(|| {
-        // Small tables
-        POPCNT16.get_or_init(|| {
-            let mut pc16 = Box::new([0u8; 1 << 16]);
-            for (i, v) in pc16.iter_mut().enumerate() {
-                *v = (i as u16).count_ones() as u8;
-            }
-            pc16
-        });
-        SQUARE_DISTANCE.get_or_init(|| {
-            let mut dist = Box::new([[0u8; SQUARE_NB]; SQUARE_NB]);
-            for s1 in 0..SQUARE_NB {
-                for s2 in 0..SQUARE_NB {
-                    let df = (file_of(Square::from(s1 as u8)) as i8
-                        - file_of(Square::from(s2 as u8)) as i8)
-                        .abs();
-                    let dr = (rank_of(Square::from(s1 as u8)) as i8
-                        - rank_of(Square::from(s2 as u8)) as i8)
-                        .abs();
-                    dist[s1][s2] = cmp::max(df, dr) as u8;
-                }
-            }
-            dist
-        });
-
-        let dual_magics = build_dual_magics();
-
-        // Heavy tables
-        let mut between = [[0u64; SQUARE_NB]; SQUARE_NB];
-        let mut line = [[0u64; SQUARE_NB]; SQUARE_NB];
-        let mut ray_pass = [[0u64; SQUARE_NB]; SQUARE_NB];
-        let mut pseudo = [[0u64; SQUARE_NB]; PIECE_TYPE_NB];
-        build_pseudo_and_between(&mut pseudo, &mut between, &mut line, &mut ray_pass);
-        // SAFETY: runs once inside `INIT_ONCE.call_once` before any reader exists (readers require `init()` to have
-        // run); each cast matches the static's declared MaybeUninit array type, so the writes are in bounds and aligned.
-        unsafe {
-            core::ptr::addr_of_mut!(BETWEEN_BB_STORAGE)
-                .cast::<[[Bitboard; SQUARE_NB]; SQUARE_NB]>()
-                .write(between);
-            core::ptr::addr_of_mut!(LINE_BB_STORAGE)
-                .cast::<[[Bitboard; SQUARE_NB]; SQUARE_NB]>()
-                .write(line);
-            core::ptr::addr_of_mut!(INVERSE_RAY_PASS_BB_STORAGE)
-                .cast::<[[Bitboard; SQUARE_NB]; SQUARE_NB]>()
-                .write(ray_pass);
-        }
-        // SAFETY: same as above: single-threaded one-time init through `call_once`, cast type equals the storage's type.
-        unsafe {
-            core::ptr::addr_of_mut!(PSEUDO_ATTACKS_STORAGE)
-                .cast::<[[Bitboard; SQUARE_NB]; PIECE_TYPE_NB]>()
-                .write(pseudo);
-        }
-        let mut pawn_attacks_table = [[0u64; SQUARE_NB]; COLOR_NB];
-        for s in 0..SQUARE_NB {
-            let b = square_bb(Square::from(s as u8));
-            pawn_attacks_table[Color::White as usize][s] = pawn_attacks(Color::White, b);
-            pawn_attacks_table[Color::Black as usize][s] = pawn_attacks(Color::Black, b);
-        }
-        // SAFETY: same as above: single-threaded one-time init through `call_once`, cast type equals the storage's type.
-        unsafe {
-            core::ptr::addr_of_mut!(PAWN_ATTACKS_STORAGE)
-                .cast::<[[Bitboard; SQUARE_NB]; COLOR_NB]>()
-                .write(pawn_attacks_table);
-        }
-        // SAFETY: same as above: one-time init under `call_once`; the cast matches the storage's
-        // declared type, so the write is in bounds and aligned.
-        unsafe {
-            core::ptr::addr_of_mut!(DUAL_MAGICS_STORAGE)
-                .cast::<AlignedDualMagics>()
-                .write(dual_magics);
-        }
-    });
-}
+/// Kept for API compatibility; all bitboard tables are now compile-time `const fn` statics.
+pub fn init() {}
 
 /// Renders a bitboard as an 8x8 ASCII board for debugging output.
 pub fn pretty(bb: Bitboard) -> String {
@@ -529,38 +475,20 @@ pub fn square_bb_pub(s: Square) -> Bitboard {
 /// aligned. Use `between_bb_pub` for the segment.
 #[inline(always)]
 pub fn line_bb_pub(s1: Square, s2: Square) -> Bitboard {
-    ensure_initialized();
-    // SAFETY: `init()` writes the table before any game logic starts, and it
-    // remains immutable for the lifetime of the process.
-    unsafe {
-        (*core::ptr::addr_of!(LINE_BB_STORAGE).cast::<[[Bitboard; SQUARE_NB]; SQUARE_NB]>())
-            [s1 as usize][s2 as usize]
-    }
+    GEOMETRY_TABLES.line[s1 as usize][s2 as usize]
 }
 
 /// Between bitboard from s1 (exclusive) to s2 (inclusive).
 #[inline(always)]
 pub fn between_bb_pub(s1: Square, s2: Square) -> Bitboard {
-    ensure_initialized();
-    // SAFETY: `init()` writes the table before any game logic starts, and it
-    // remains immutable for the lifetime of the process.
-    unsafe {
-        (*core::ptr::addr_of!(BETWEEN_BB_STORAGE).cast::<[[Bitboard; SQUARE_NB]; SQUARE_NB]>())
-            [s1 as usize][s2 as usize]
-    }
+    GEOMETRY_TABLES.between[s1 as usize][s2 as usize]
 }
 
 /// Ray pass bitboard: rays from s1 that pass through s2 (or could reach s2).
 /// C++: RayPassBB\[s1\]\[s2\] = attacks_bb(pt, s1, 0) & (attacks_bb(pt, s2, square_bb(s1)) | s2);
 #[inline(always)]
 pub fn ray_pass_bb(s1: Square, s2: Square) -> Bitboard {
-    ensure_initialized();
-    // SAFETY: `init()` writes the table before any game logic starts, and it
-    // remains immutable for the lifetime of the process.
-    unsafe {
-        (*core::ptr::addr_of!(INVERSE_RAY_PASS_BB_STORAGE)
-            .cast::<[[Bitboard; SQUARE_NB]; SQUARE_NB]>())[s2 as usize][s1 as usize]
-    }
+    GEOMETRY_TABLES.inverse_ray_pass[s2 as usize][s1 as usize]
 }
 
 /// Full diagonal through the square, including the square itself.
@@ -860,7 +788,7 @@ pub fn distance_rank(x: Square, y: Square) -> i32 {
 /// Returns the chess distance (king move distance) between two squares
 #[inline(always)]
 pub fn distance_square(x: Square, y: Square) -> u8 {
-    SQUARE_DISTANCE.get().unwrap()[x as usize][y as usize]
+    SQUARE_DISTANCE[x as usize][y as usize]
 }
 
 /// Returns the minimum distance from file to the board edges
@@ -887,22 +815,12 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn test_popcnt16() {
-        init();
-        let tbl = POPCNT16.get().unwrap();
-        assert_eq!(tbl[0], 0);
-        assert_eq!(tbl[0xFFFF], 16);
-        assert_eq!(tbl[0b1010_1010_1010_1010], 8);
-    }
-
-    #[test]
     fn test_square_distance() {
-        init();
-        let d = SQUARE_DISTANCE.get().unwrap();
         let a1 = Square::SQ_A1 as usize;
         let h8 = Square::SQ_H8 as usize;
-        assert_eq!(d[a1][h8], 7);
-        assert_eq!(d[a1][a1], 0);
+        assert_eq!(SQUARE_DISTANCE[a1][h8], 7);
+        assert_eq!(SQUARE_DISTANCE[a1][a1], 0);
+        assert_eq!(distance_square(Square::SQ_A1, Square::SQ_H8), 7);
     }
 
     #[test]
@@ -1066,7 +984,7 @@ mod tests {
             let b = Square::from(s2);
             let df = (file_of(a) as i8 - file_of(b) as i8).unsigned_abs();
             let dr = (rank_of(a) as i8 - rank_of(b) as i8).unsigned_abs();
-            let d = SQUARE_DISTANCE.get().unwrap()[s1 as usize][s2 as usize];
+            let d = SQUARE_DISTANCE[s1 as usize][s2 as usize];
             prop_assert_eq!(d, df.max(dr));
         }
     }

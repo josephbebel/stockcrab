@@ -89,6 +89,7 @@ pub const USE_PAIR_ACTIVATIONS: bool = false;
 ///     AffineTransform<FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2, 1> fc_2;
 /// };
 /// ```
+#[repr(align(64))]
 #[derive(Clone)]
 pub struct NetworkArchitecture {
     pub fc_0: AffineTransformSparseInput<{ L1 }, L2>,
@@ -210,22 +211,11 @@ impl NetworkArchitecture {
         // concat_buffer holds [ac_sqr_0 | ac_0 | ac_sqr_1 | ac_1]
         const CONCAT_LEN: usize = ceil_to_multiple(FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2, 32);
 
-        // Buffer structure for intermediate computations, cache-line aligned per field.
-        // Plain stack buffer; no per-call heap allocation.
-        #[repr(C)]
-        struct Buffer {
-            fc_0_out: Aligned<A64, [i32; ceil_to_multiple(FC_0_OUTPUTS, 32)]>,
-            concat_buffer: Aligned<A64, [u8; CONCAT_LEN]>,
-            fc_1_out: Aligned<A64, [i32; ceil_to_multiple(FC_1_OUTPUTS, 32)]>,
-            fc_2_out: Aligned<A64, [i32; ceil_to_multiple(1, 32)]>,
-        }
-
-        let mut buffer = Buffer {
-            fc_0_out: Aligned([0; ceil_to_multiple(FC_0_OUTPUTS, 32)]),
-            concat_buffer: Aligned([0; CONCAT_LEN]),
-            fc_1_out: Aligned([0; ceil_to_multiple(FC_1_OUTPUTS, 32)]),
-            fc_2_out: Aligned([0; ceil_to_multiple(1, 32)]),
-        };
+        // Intermediate stack buffers, cache-line aligned; no per-call heap allocation.
+        let mut fc_0_out = Aligned::<A64, _>([0i32; ceil_to_multiple(FC_0_OUTPUTS, 32)]);
+        let mut fc_1_out = Aligned::<A64, _>([0i32; ceil_to_multiple(FC_1_OUTPUTS, 32)]);
+        let mut fc_2_out = Aligned::<A64, _>([0i32; ceil_to_multiple(1, 32)]);
+        let mut concat_buffer = Aligned::<A64, _>([0u8; CONCAT_LEN]);
 
         // fc_0
         #[cfg(all(
@@ -234,25 +224,22 @@ impl NetworkArchitecture {
             target_feature = "avx512bw"
         ))]
         if let Some(nnz) = nnz {
-            self.fc_0.propagate_with_nnz(
-                transformed_features,
-                &mut buffer.fc_0_out[..FC_0_OUTPUTS],
-                nnz,
-            );
+            self.fc_0
+                .propagate_with_nnz(transformed_features, &mut fc_0_out[..FC_0_OUTPUTS], nnz);
         } else {
             self.fc_0
-                .propagate(transformed_features, &mut buffer.fc_0_out[..FC_0_OUTPUTS]);
+                .propagate(transformed_features, &mut fc_0_out[..FC_0_OUTPUTS]);
         }
         #[cfg(stockcrab_nnz_bitset)]
         if let Some(bitset) = bitset {
             self.fc_0.propagate_with_bitset(
                 transformed_features,
-                &mut buffer.fc_0_out[..FC_0_OUTPUTS],
+                &mut fc_0_out[..FC_0_OUTPUTS],
                 bitset,
             );
         } else {
             self.fc_0
-                .propagate(transformed_features, &mut buffer.fc_0_out[..FC_0_OUTPUTS]);
+                .propagate(transformed_features, &mut fc_0_out[..FC_0_OUTPUTS]);
         }
         #[cfg(not(any(
             stockcrab_nnz_bitset,
@@ -263,59 +250,58 @@ impl NetworkArchitecture {
             )
         )))]
         self.fc_0
-            .propagate(transformed_features, &mut buffer.fc_0_out[..FC_0_OUTPUTS]);
+            .propagate(transformed_features, &mut fc_0_out[..FC_0_OUTPUTS]);
 
         // ac_sqr_0 -> concat[0..L2], ac_0 -> concat[L2..2*L2]
         if USE_PAIR_ACTIVATIONS {
-            let (squared, rest) =
-                buffer.concat_buffer[..FC_0_OUTPUTS * 2].split_at_mut(FC_0_OUTPUTS);
+            let (squared, rest) = concat_buffer[..FC_0_OUTPUTS * 2].split_at_mut(FC_0_OUTPUTS);
             self.ac_sqr_0
-                .propagate_pair(&buffer.fc_0_out[..FC_0_OUTPUTS], squared, rest);
+                .propagate_pair(&fc_0_out[..FC_0_OUTPUTS], squared, rest);
         } else {
             self.ac_sqr_0.propagate(
-                &buffer.fc_0_out[..FC_0_OUTPUTS],
-                &mut buffer.concat_buffer[..FC_0_OUTPUTS],
+                &fc_0_out[..FC_0_OUTPUTS],
+                &mut concat_buffer[..FC_0_OUTPUTS],
             );
             self.ac_0.propagate(
-                &buffer.fc_0_out[..FC_0_OUTPUTS],
-                &mut buffer.concat_buffer[FC_0_OUTPUTS..FC_0_OUTPUTS * 2],
+                &fc_0_out[..FC_0_OUTPUTS],
+                &mut concat_buffer[FC_0_OUTPUTS..FC_0_OUTPUTS * 2],
             );
         }
 
         // fc_1 over the first 2*L2 concat entries
         self.fc_1.propagate(
-            &buffer.concat_buffer[..FC_0_OUTPUTS * 2],
-            &mut buffer.fc_1_out[..FC_1_OUTPUTS],
+            &concat_buffer[..FC_0_OUTPUTS * 2],
+            &mut fc_1_out[..FC_1_OUTPUTS],
         );
 
         // ac_sqr_1 -> concat[2*L2..2*L2+L3], ac_1 -> concat[2*L2+L3..2*L2+2*L3]
         if USE_PAIR_ACTIVATIONS {
-            let (_, activation_out) = buffer.concat_buffer.split_at_mut(FC_0_OUTPUTS * 2);
+            let (_, activation_out) = concat_buffer.split_at_mut(FC_0_OUTPUTS * 2);
             let (squared, clipped) = activation_out[..FC_1_OUTPUTS * 2].split_at_mut(FC_1_OUTPUTS);
             self.ac_sqr_1
-                .propagate_pair(&buffer.fc_1_out[..FC_1_OUTPUTS], squared, clipped);
+                .propagate_pair(&fc_1_out[..FC_1_OUTPUTS], squared, clipped);
         } else {
             self.ac_sqr_1.propagate(
-                &buffer.fc_1_out[..FC_1_OUTPUTS],
-                &mut buffer.concat_buffer[FC_0_OUTPUTS * 2..FC_0_OUTPUTS * 2 + FC_1_OUTPUTS],
+                &fc_1_out[..FC_1_OUTPUTS],
+                &mut concat_buffer[FC_0_OUTPUTS * 2..FC_0_OUTPUTS * 2 + FC_1_OUTPUTS],
             );
             self.ac_1.propagate(
-                &buffer.fc_1_out[..FC_1_OUTPUTS],
-                &mut buffer.concat_buffer
+                &fc_1_out[..FC_1_OUTPUTS],
+                &mut concat_buffer
                     [FC_0_OUTPUTS * 2 + FC_1_OUTPUTS..FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2],
             );
         }
 
         // fc_2 over the full concatenated buffer (2*L2 + 2*L3)
         self.fc_2.propagate(
-            &buffer.concat_buffer[..FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2],
-            &mut buffer.fc_2_out[..1],
+            &concat_buffer[..FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2],
+            &mut fc_2_out[..1],
         );
 
         // Forward (skip) connection plus fc_2 output.
         const _: () = assert!(FC_0_OUTPUTS >= 2);
-        let mut fwd_out: i32 = buffer.fc_2_out[0];
-        let skip_0: i32 = buffer.fc_0_out[FC_0_OUTPUTS - 2] - buffer.fc_0_out[FC_0_OUTPUTS - 1];
+        let mut fwd_out: i32 = fc_2_out[0];
+        let skip_0: i32 = fc_0_out[FC_0_OUTPUTS - 2] - fc_0_out[FC_0_OUTPUTS - 1];
         fwd_out += skip_0;
 
         // fwd_out is such that 1.0 is equal to HIDDEN_ONE_VAL*(1<<WEIGHT_SCALE_BITS)*2 in

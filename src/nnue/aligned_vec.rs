@@ -324,11 +324,7 @@ impl<T> AlignedVec<T> {
     {
         self.assert_mutable();
         assert!(src.len() <= self.len, "source slice too long");
-        // SAFETY: `src.len() <= self.len` was just asserted, `self` is owned (not Shared) so it is
-        // writable, and `&mut self` guarantees `src` (borrowed separately) cannot overlap it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr(), src.len());
-        }
+        self.as_mut_slice()[..src.len()].copy_from_slice(src);
     }
 
     /// Returns a slice of the entire AlignedVec

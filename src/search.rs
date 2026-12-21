@@ -18,7 +18,7 @@
 //! state; `NonPV`/`PV`/`Root` implement `NodeType` in place of the C++ template parameter.
 
 use core::cmp::{max, min};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::bitboard_fast::*;
@@ -26,7 +26,7 @@ use crate::evaluate::{AccumulatorCaches, Networks, evaluate as nnue_evaluate};
 use crate::history::*;
 use crate::misc::{PRNG, now};
 use crate::movegen::{GenType, generate};
-use crate::movepick::MovePicker;
+use crate::movepick::{MovePicker, MovePickerContext};
 use crate::nnue::nnue_accumulator::AccumulatorStack;
 use crate::position::Position;
 use crate::syzygy::{ProbeState, WDLScore, rank_root_moves};
@@ -84,11 +84,26 @@ unsafe fn div_pos(x: i32, d: i32) -> i32 {
     x / d
 }
 
-// LMR history divisor, a quadratic in the depth (upstream `lmr_divisor`).
+// LMR history scaling via a precomputed reciprocal table (upstream `lmr_history`).
 #[inline(always)]
-fn lmr_divisor(depth: i32) -> i32 {
-    let d = min(depth, 16);
-    2989 + 6 * (d - 9) * (d - 8)
+fn lmr_history(history: i32, depth: i32) -> i32 {
+    // The weighted sum of four i16 histories has magnitude below 2^18.
+    // Rounding the reciprocal up adds less than 2^-14 to the quotient
+    // magnitude, less than one remainder unit for any divisor below 2^14.
+    const SCALE: i64 = 1i64 << 32;
+    const MULTIPLIERS: [i32; 17] = {
+        let mut table = [0i32; 17];
+        let mut d = 0i32;
+        while d <= 16 {
+            let divisor = 2989 + 6 * (d - 9) * (d - 8);
+            assert!(divisor > 1 && divisor < (1 << 14));
+            table[d as usize] = ((SCALE + divisor as i64 - 1) / divisor as i64) as i32;
+            d += 1;
+        }
+        table
+    };
+    debug_assert!(depth > 0 && history.abs() < (1 << 18));
+    ((i64::from(history) * i64::from(MULTIPLIERS[min(depth, 16) as usize])) / SCALE) as i32
 }
 
 // Value constants
@@ -413,6 +428,17 @@ fn is_shuffling(mv: Move, ss: *const Stack, pos: &Position) -> bool {
     }
 }
 
+/// Raw pointer to the active `TranspositionTable`, valid only while `with_tt_locked` holds the
+/// TT read lock. Wrapped so `Worker` gets compiler-checked auto-`Send` instead of a blanket
+/// `unsafe impl Send for Worker`.
+#[derive(Copy, Clone)]
+struct SendTtPtr(*const TranspositionTable);
+
+// SAFETY: `SendTtPtr` is null whenever `Worker` moves between threads (it is only populated
+// inside `with_tt_locked` and cleared before returning or unwinding), and `TranspositionTable`
+// is `Sync`.
+unsafe impl Send for SendTtPtr {}
+
 /// Search::Worker is the class that does the actual search.
 /// It is instantiated once per thread, and it is responsible for keeping track
 /// of the search history, and storing data required for the search.
@@ -433,7 +459,7 @@ pub struct Worker {
     pub numa_thread_idx: usize,
     pub numa_total: usize,
     pub numa_access_token: NumaReplicatedAccessToken, // Match C++ field name exactly
-    tt_ptr: *const TranspositionTable,
+    tt_ptr: SendTtPtr,
     network_snapshot: Arc<Networks>,
     search_control: Arc<SearchControl>, // Lock-free access to search flags
 
@@ -448,7 +474,7 @@ pub struct Worker {
     /// threads can sum them while this worker is searching (the worker itself is moved out of its
     /// mutex for the duration of a search, so it cannot be reached through the pool).
     pub counters: Arc<WorkerCounters>,
-    pub nmp_min_ply: AtomicUsize,
+    pub nmp_min_ply: Depth,
     pub root_depth: Depth,
     seek_mate: bool,
     pub completed_depth: Depth,
@@ -485,11 +511,11 @@ impl Worker {
     ) -> Self {
         // The TT pointer is only valid during a search: `start_searching` points it at the
         // table while holding the TT read lock and clears it again afterwards.
-        let tt_ptr: *const TranspositionTable = core::ptr::null();
+        let tt_ptr = SendTtPtr(core::ptr::null());
         let network_snapshot = shared_state.networks.get(numa_access_token);
         let search_control = Arc::clone(&shared_state.search_control);
 
-        let worker = Self {
+        let mut worker = Self {
             shared_state,
             manager,
             thread_idx,
@@ -504,7 +530,7 @@ impl Worker {
             root_pos: Position::default(),
             tb_config: TablebaseConfig::default(),
             counters: Arc::new(WorkerCounters::default()),
-            nmp_min_ply: AtomicUsize::new(0),
+            nmp_min_ply: 0,
             root_depth: 0,
             seek_mate: false,
             completed_depth: 0,
@@ -523,7 +549,7 @@ impl Worker {
             refresh_table: AccumulatorCaches::new(),
         };
 
-        // Histories are filled by clear(), which ThreadPool::clear() calls before any use.
+        worker.clear();
         worker
     }
 
@@ -552,7 +578,7 @@ impl Worker {
     /// `start_searching` holds, see there.
     #[inline(always)]
     fn tt<'a>(&self) -> &'a TranspositionTable {
-        debug_assert!(!self.tt_ptr.is_null(), "TT used outside of a search");
+        debug_assert!(!self.tt_ptr.0.is_null(), "TT used outside of a search");
         // SAFETY: `tt_ptr` is non-null only between the start and the end of
         // `start_searching`, where it points at the table inside the `Arc<RwLock<..>>` of
         // `shared_state.tt` and a read guard on that lock is held. The table is moved only with
@@ -560,7 +586,7 @@ impl Worker {
         // lock's write guard, which cannot be taken while the read guard is held. So the
         // pointee outlives every use inside the search, and the references handed out here never
         // outlive `start_searching` (they only live in its callees' locals).
-        unsafe { &*self.tt_ptr }
+        unsafe { &*self.tt_ptr.0 }
     }
 
     /// Lock-free access to search control flags (hot path)
@@ -654,7 +680,7 @@ impl Worker {
         // Reset statistics
         self.counters.nodes.store(0, Ordering::Relaxed);
         self.counters.tb_hits.store(0, Ordering::Relaxed);
-        self.nmp_min_ply.store(0, Ordering::Relaxed);
+        self.nmp_min_ply = 0;
         self.counters.best_move_changes.store(0, Ordering::Relaxed);
         self.root_depth = 0;
         self.completed_depth = 0;
@@ -692,15 +718,15 @@ impl Worker {
     /// second read lock could deadlock against a waiting writer). Costs one uncontended lock per
     /// search, nothing on the hot path.
     fn with_tt_locked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        if !self.tt_ptr.is_null() {
+        if !self.tt_ptr.0.is_null() {
             return f(self);
         }
         let tt_lock = Arc::clone(&self.shared_state.tt);
         let tt_guard = tt_lock.read().unwrap();
         tt_guard.mark_search_active();
-        self.tt_ptr = &*tt_guard;
+        self.tt_ptr = SendTtPtr(&*tt_guard);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
-        self.tt_ptr = core::ptr::null();
+        self.tt_ptr = SendTtPtr(core::ptr::null());
         drop(tt_guard);
         match result {
             Ok(r) => r,
@@ -991,27 +1017,6 @@ impl Worker {
         extended_scores
     }
 
-    /// Order the searched PV lines of a MultiPV analysis with the root in the
-    /// tablebases (inline in C++ `iterative_deepening`).
-    fn sort_tb_multi_pv(&mut self, pv_idx: usize, multi_pv: usize) {
-        if !self.should_stop() && !self.root_moves[pv_idx].is_inexact() {
-            let (mut tb_rank, score) = {
-                let searched = &self.root_moves[pv_idx];
-                (searched.tb_rank, searched.score)
-            };
-            debug_assert!(!((tb_rank >= 0 && is_mated(score)) || (tb_rank <= 0 && is_mate(score))));
-            if tb_rank > 0 && is_mate(score) {
-                tb_rank = max(tb_rank, self.root_moves[0].tb_rank);
-            } else if tb_rank < 0 && is_mated(score) {
-                for rm in self.root_moves.iter().take(multi_pv) {
-                    tb_rank = min(tb_rank, rm.tb_rank);
-                }
-            }
-            self.root_moves[pv_idx].tb_rank = tb_rank;
-        }
-        self.root_moves[..=pv_idx].sort_by(|a, b| b.tb_rank.cmp(&a.tb_rank).then_with(|| a.cmp(b)));
-    }
-
     /// Main iterative deepening loop. It calls search() repeatedly with increasing
     /// depth until the allocated thinking time has been consumed, the user stops
     /// the search, or the maximum search depth is reached.
@@ -1044,7 +1049,9 @@ impl Worker {
         // (ss - 7) is needed for update_continuation_histories(ss - 1) which accesses (ss - 6),
         // (ss + 2) is needed for initialization of cutOffCnt.
         let mut stack = vec![Stack::default(); MAX_PLY as usize + 10];
-        let ss = &mut stack[7] as *mut Stack;
+        // SAFETY: `stack` has `MAX_PLY + 10 >= 10` elements, so `add(7)` stays within the
+        // allocation and preserves provenance over the entire `stack` buffer.
+        let ss = unsafe { stack.as_mut_ptr().add(7) };
 
         // Initialize stack sentinels
         // SAFETY: `stack` has MAX_PLY + 10 entries and `ss` is index 7, so ss-7..=ss+MAX_PLY+2 (indices 0..=MAX_PLY+9) are
@@ -1178,13 +1185,17 @@ impl Worker {
             for pv_idx in 0..multi_pv {
                 self.pv_idx = pv_idx;
 
-                if pv_idx == self.pv_last {
+                // Define the group of rootMoves being searched together
+                if !self.tb_config.root_in_tb {
+                    self.pv_last = self.root_moves.len();
+                } else if pv_idx == self.pv_last {
                     pv_first = self.pv_last;
                     self.pv_last += 1;
                     while self.pv_last < self.root_moves.len() {
-                        if self.root_moves[self.pv_last].tb_rank
-                            != self.root_moves[pv_first].tb_rank
-                        {
+                        if !same_tb_group(
+                            &self.root_moves[self.pv_last],
+                            &self.root_moves[pv_first],
+                        ) {
                             break;
                         }
                         self.pv_last += 1;
@@ -1216,16 +1227,17 @@ impl Worker {
                     recover_aborted_multipv(&mut self.root_moves, pv_idx, multi_pv);
                 }
 
-                if multi_pv > 1 {
-                    // With rootInTB, tbRank may order rootMoves by DTZ: after a rep for wins,
-                    // and for losses with drawing chances. For MultiPV analysis this can lead to
-                    // a non-monotonic order of mate scores. So once search has proven a mate or
-                    // mated-in score, we order such lines by mate score.
-                    if self.tb_config.root_in_tb {
-                        self.sort_tb_multi_pv(pv_idx, multi_pv);
-                    } else {
-                        self.root_moves[pv_first..=pv_idx].sort();
-                    }
+                // Sort the PV lines searched so far in this group
+                self.root_moves[pv_first..=pv_idx].sort();
+
+                // With rootInTB, ensure that the best move has the best tbRank unless it has
+                // an exact mate score.
+                let stop = self.should_stop();
+                if self.tb_config.root_in_tb
+                    && is_decisive(self.root_moves[0].tb_score)
+                    && (pv_idx + 1 == multi_pv || stop)
+                {
+                    promote_best_tb_move(&mut self.root_moves, pv_idx, stop);
                 }
 
                 // Having sorted the PV lines searched so far, we update the GUI
@@ -1993,7 +2005,7 @@ impl Worker {
                         >= beta - 14 * depth - 46 * improving as i32 + 368
                     && excluded_move == Move::none()
                     && pos.non_pawn_material_of(us) > 0
-                    && (*ss).ply >= self.nmp_min_ply.load(Ordering::Relaxed) as i32
+                    && (*ss).ply >= self.nmp_min_ply
                     && beta >= -2028
                 {
                     debug_assert!((*ss.offset(-1)).current_move != Move::null());
@@ -2020,22 +2032,19 @@ impl Worker {
 
                     // Do not return unproven mate or TB scores
                     if value >= beta && !is_win(value) {
-                        if self.nmp_min_ply.load(Ordering::Relaxed) > 0 || depth < 16 {
+                        if self.nmp_min_ply > 0 || depth < 16 {
                             (*ss).prior_nmp_fail_high += 1;
                             return value;
                         }
 
-                        debug_assert!(self.nmp_min_ply.load(Ordering::Relaxed) == 0);
+                        debug_assert!(self.nmp_min_ply == 0);
 
                         // Do verification search at high depths, with null move pruning
                         // disabled until ply exceeds nmpMinPly.
-                        self.nmp_min_ply.store(
-                            ((*ss).ply + 3 * (depth - reduction) / 4) as usize,
-                            Ordering::Relaxed,
-                        );
+                        self.nmp_min_ply = (*ss).ply + 3 * (depth - reduction) / 4;
                         let v =
                             self.search::<NonPV>(pos, ss, beta - 1, beta, depth - reduction, false);
-                        self.nmp_min_ply.store(0, Ordering::Relaxed);
+                        self.nmp_min_ply = 0;
 
                         if v >= beta {
                             (*ss).prior_nmp_fail_high += 1;
@@ -2068,16 +2077,12 @@ impl Worker {
                 {
                     debug_assert!(prob_cut_beta < VALUE_INFINITE && prob_cut_beta > beta);
 
-                    let mut mp = MovePicker::new_probcut(
-                        pos,
-                        tt_data.mv,
-                        prob_cut_beta - (*ss).static_eval,
-                        self.capture_history.as_ref() as *const _,
-                    );
+                    let mut mp =
+                        MovePicker::new_probcut(pos, tt_data.mv, prob_cut_beta - (*ss).static_eval);
                     let prob_cut_depth = depth - if improving { 5 } else { 3 };
 
                     loop {
-                        let mv = mp.next_move();
+                        let mv = mp.next_move_probcut(pos, self.capture_history.as_ref());
                         if mv == Move::none() {
                             break;
                         }
@@ -2157,19 +2162,7 @@ impl Worker {
                 ]
             };
 
-            // The pawn entry comes directly from the shared histories
-            let pawn_entry = self.shared_state.shared_histories.pawn_entry(pos);
-            let mut mp = MovePicker::new_main(
-                pos,
-                tt_data.mv,
-                depth,
-                self.main_history.as_ref() as *const _,
-                self.low_ply_history.as_ref() as *const _,
-                self.capture_history.as_ref() as *const _,
-                &cont_hist[..],
-                pawn_entry as *const _,
-                (*ss).ply,
-            );
+            let mut mp = MovePicker::new_main(pos, tt_data.mv, depth, (*ss).ply);
 
             value = best_value;
             let mut move_count = 0;
@@ -2177,7 +2170,14 @@ impl Worker {
             // Step 14. Loop through all legal moves until no moves remain
             // or a beta cutoff occurs.
             loop {
-                move_ = mp.next_move();
+                move_ = mp.next_move(&MovePickerContext {
+                    pos,
+                    main_history: self.main_history.as_ref(),
+                    low_ply_history: self.low_ply_history.as_ref(),
+                    capture_history: self.capture_history.as_ref(),
+                    continuation_history: &cont_hist[..],
+                    pawn_history: self.shared_state.shared_histories.pawn_entry(pos),
+                });
                 if move_ == Move::none() {
                     break;
                 }
@@ -2318,10 +2318,8 @@ impl Worker {
                                 / 32
                         };
                         // (*Scaler): Generally, lower divisors scale well
-                        // div_pos: lmr_divisor(depth) is at least 2989 for depth >= 1 (min(depth, 16)
-                        // keeps the quadratic small, and depth > 0 in the move loop).
                         let adjusted_lmr_depth =
-                            lmr_depth + div_pos(history + history_boost, lmr_divisor(depth));
+                            lmr_depth + lmr_history(history + history_boost, depth);
 
                         let futility_value = (*ss).static_eval
                             + 112 * adjusted_lmr_depth
@@ -3018,23 +3016,18 @@ impl Worker {
                 None
             };
 
-            // The pawn entry comes directly from the shared histories
-            let pawn_entry = self.shared_state.shared_histories.pawn_entry(pos);
-            let mut mp = MovePicker::new_main(
-                pos,
-                tt_data.mv,
-                DEPTH_QS,
-                self.main_history.as_ref() as *const _,
-                self.low_ply_history.as_ref() as *const _,
-                self.capture_history.as_ref() as *const _,
-                &cont_hist[..],
-                pawn_entry as *const _,
-                (*ss).ply,
-            );
+            let mut mp = MovePicker::new_main(pos, tt_data.mv, DEPTH_QS, (*ss).ply);
 
             // Step 5. Loop through moves
             loop {
-                move_ = mp.next_move();
+                move_ = mp.next_move(&MovePickerContext {
+                    pos,
+                    main_history: self.main_history.as_ref(),
+                    low_ply_history: self.low_ply_history.as_ref(),
+                    capture_history: self.capture_history.as_ref(),
+                    continuation_history: &cont_hist[..],
+                    pawn_history: self.shared_state.shared_histories.pawn_entry(pos),
+                });
                 if move_ == Move::none() {
                     break;
                 }
@@ -3310,10 +3303,10 @@ impl Worker {
         debug_assert!(depth >= 0 && move_count >= 0);
         // SAFETY: depth and move_count are non-negative (above) and clamped to <= 255, REDUCTIONS has 256 entries
         let reduction_scale = unsafe {
-            *REDUCTIONS.get_unchecked(depth.min(255) as usize)
-                * *REDUCTIONS.get_unchecked(move_count.min(255) as usize)
+            (*REDUCTIONS.get_unchecked(depth.min(255) as usize)
+                * *REDUCTIONS.get_unchecked(move_count.min(255) as usize)) as u32
         };
-        reduction_scale + !improving as i32 * reduction_scale * 193 / 512 + 961
+        (reduction_scale + !improving as u32 * reduction_scale * 193 / 512 + 961) as i32
     }
 
     // Evaluate position
@@ -3616,9 +3609,14 @@ impl Worker {
     /// instead. This function is called to check whether the search should be
     /// stopped based on predefined thresholds like time limits or nodes searched.
     fn elapsed(&self) -> u64 {
-        // Get nodes_searched value first to avoid nested lock acquisition
-        let nodes = self.shared_state.threads.read().unwrap().nodes_searched() as i64;
-        self.main_manager().elapsed(|| nodes)
+        let mgr = self.main_manager();
+        if mgr.tm.read().unwrap().uses_nodes_time() {
+            // Read nodes_searched before taking `tm` inside `elapsed` to avoid nested locks.
+            let nodes = self.shared_state.threads.read().unwrap().nodes_searched() as i64;
+            mgr.elapsed(|| nodes)
+        } else {
+            mgr.elapsed_time()
+        }
     }
 
     pub fn elapsed_time(&self) -> u64 {
@@ -3757,6 +3755,63 @@ pub fn recover_aborted_multipv(moves: &mut RootMoves, pv_idx: usize, multi_pv: u
         if rm.is_exact_loss() {
             rm.inexact_lower = true;
         }
+    }
+}
+
+/// With rootInTB, root moves are searched in same-tbRank-groups for draws,
+/// and in a single win-group, or in a single loss-group.
+fn same_tb_group(a: &RootMove, b: &RootMove) -> bool {
+    a.tb_rank == b.tb_rank || (is_decisive(a.tb_score) && a.tb_score == b.tb_score)
+}
+
+/// Within a W/L group, root moves are sorted by score. If the bestmove does not have an
+/// exact mate score, we need to promote the best tbRank move to bestmove.
+fn promote_best_tb_move(root_moves: &mut RootMoves, pv_idx: usize, stop: bool) {
+    if !root_moves[0].is_inexact()
+        && (is_mate(root_moves[0].score)
+            || (is_mated(root_moves[0].score) && (pv_idx != 0 || !stop)))
+    {
+        return;
+    }
+
+    let mut last = 1;
+    while last < root_moves.len() && same_tb_group(&root_moves[last], &root_moves[0]) {
+        last += 1;
+    }
+
+    // Proven mated-ins should never be promoted based on their tbRank.
+    if root_moves[0].tb_score < 0 {
+        for (i, rm) in root_moves
+            .iter()
+            .enumerate()
+            .take(last.min(pv_idx + 1))
+            .skip(1)
+        {
+            if is_mated(rm.score) && rm.is_exact_loss() {
+                last = i;
+                break;
+            }
+        }
+    }
+
+    // Match C++ `std::max_element`: pick the first element with the maximum tb_rank.
+    let mut best = 0;
+    for i in 1..last {
+        if root_moves[i].tb_rank > root_moves[best].tb_rank {
+            best = i;
+        }
+    }
+    if root_moves[best].tb_rank == root_moves[0].tb_rank {
+        return;
+    }
+
+    root_moves[..=best].rotate_right(1);
+
+    // The promoted move may be unsearched or partially searched.
+    if root_moves[0].score == -VALUE_INFINITE || is_mated(root_moves[0].score) {
+        root_moves[0].score = root_moves[0].tb_score;
+        root_moves[0].uci_score = root_moves[0].tb_score;
+        root_moves[0].unset_inexact();
     }
 }
 
@@ -4120,5 +4175,92 @@ mod tests {
 
         limits.npmsec = 1000;
         assert!(!abort_syzygy_extension(&limits, 4, u128::MAX / 16, 40));
+    }
+
+    #[test]
+    fn same_tb_group_merges_decisive_groups_and_keeps_draw_ranks_separate() {
+        let mut win_a = RootMove::new(Move::from_to(Square::SQ_E2, Square::SQ_E4));
+        win_a.tb_rank = 1000;
+        win_a.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+
+        let mut win_b = RootMove::new(Move::from_to(Square::SQ_D2, Square::SQ_D4));
+        win_b.tb_rank = 995;
+        win_b.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+
+        let mut loss_a = RootMove::new(Move::from_to(Square::SQ_C2, Square::SQ_C4));
+        loss_a.tb_rank = -1000;
+        loss_a.tb_score = VALUE_TB_LOSS_IN_MAX_PLY;
+
+        let mut loss_b = RootMove::new(Move::from_to(Square::SQ_B2, Square::SQ_B4));
+        loss_b.tb_rank = -990;
+        loss_b.tb_score = VALUE_TB_LOSS_IN_MAX_PLY;
+
+        let mut draw_a = RootMove::new(Move::from_to(Square::SQ_A2, Square::SQ_A4));
+        draw_a.tb_rank = 0;
+        draw_a.tb_score = VALUE_DRAW;
+
+        let mut draw_b = RootMove::new(Move::from_to(Square::SQ_G2, Square::SQ_G4));
+        draw_b.tb_rank = -1;
+        draw_b.tb_score = VALUE_DRAW;
+
+        assert!(same_tb_group(&win_a, &win_b));
+        assert!(same_tb_group(&loss_a, &loss_b));
+        assert!(!same_tb_group(&win_a, &loss_a));
+        assert!(!same_tb_group(&draw_a, &draw_b));
+        assert!(same_tb_group(&draw_a, &draw_a));
+    }
+
+    #[test]
+    fn promote_best_tb_move_respects_mates_tie_order_and_proven_losses() {
+        let m1 = Move::from_to(Square::SQ_E2, Square::SQ_E4);
+        let m2 = Move::from_to(Square::SQ_D2, Square::SQ_D4);
+        let m3 = Move::from_to(Square::SQ_C2, Square::SQ_C4);
+
+        // 1. Exact mate at index 0 is kept even if another move has higher tb_rank.
+        let mut rm1 = RootMove::new(m1);
+        rm1.tb_rank = 990;
+        rm1.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+        rm1.score = VALUE_MATE - 10;
+        let mut rm2 = RootMove::new(m2);
+        rm2.tb_rank = 1000;
+        rm2.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+        rm2.score = VALUE_TB_WIN_IN_MAX_PLY;
+        let mut moves = vec![rm1, rm2];
+        promote_best_tb_move(&mut moves, 0, false);
+        assert_eq!(moves[0].pv[0], m1);
+
+        // 2. Without an exact mate, the first move with maximum tb_rank is promoted
+        //    and an unsearched promoted move receives its tb_score.
+        let mut w1 = RootMove::new(m1);
+        w1.tb_rank = 990;
+        w1.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+        w1.score = VALUE_TB_WIN_IN_MAX_PLY;
+        let mut w2 = RootMove::new(m2);
+        w2.tb_rank = 1000;
+        w2.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+        w2.score = -VALUE_INFINITE;
+        w2.inexact_lower = true;
+        let mut w3 = RootMove::new(m3);
+        w3.tb_rank = 1000;
+        w3.tb_score = VALUE_TB_WIN_IN_MAX_PLY;
+        let mut moves = vec![w1, w2, w3];
+        promote_best_tb_move(&mut moves, 0, false);
+        assert_eq!(moves[0].pv[0], m2);
+        assert_eq!(moves[0].score, VALUE_TB_WIN_IN_MAX_PLY);
+        assert_eq!(moves[0].uci_score, VALUE_TB_WIN_IN_MAX_PLY);
+        assert!(!moves[0].is_inexact());
+
+        // 3. In a losing group, proven mated-in moves at i <= pv_idx are never promoted.
+        let mut l1 = RootMove::new(m1);
+        l1.tb_rank = -1000;
+        l1.tb_score = VALUE_TB_LOSS_IN_MAX_PLY;
+        l1.score = VALUE_TB_LOSS_IN_MAX_PLY;
+        let mut l2 = RootMove::new(m2);
+        l2.tb_rank = -990;
+        l2.tb_score = VALUE_TB_LOSS_IN_MAX_PLY;
+        l2.score = -VALUE_MATE + 10; // exact mated-in
+        let mut moves = vec![l1, l2];
+        promote_best_tb_move(&mut moves, 1, false);
+        assert_eq!(moves[0].pv[0], m1);
     }
 }

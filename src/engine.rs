@@ -94,13 +94,17 @@ pub use crate::thread::NumaConfig;
 
 // The `Network` type comes from the nnue module (via `crate::nnue::network`).
 
+struct ReplicatedInner<T> {
+    data: Arc<T>,
+    replicas: std::collections::BTreeMap<usize, Arc<T>>,
+}
+
 /// Lazy NUMA-replicated container for the network.
 ///
 /// Workers retain immutable snapshots. Node zero shares the canonical allocation;
 /// other nodes receive local replicas when first used.
 pub struct LazyNumaReplicated<T> {
-    data: Arc<Mutex<Arc<T>>>,
-    replicas: Arc<Mutex<std::collections::BTreeMap<usize, Arc<T>>>>,
+    inner: Arc<Mutex<ReplicatedInner<T>>>,
 }
 
 pub(crate) trait NumaReplicable {
@@ -110,8 +114,10 @@ pub(crate) trait NumaReplicable {
 impl<T> LazyNumaReplicated<T> {
     pub fn new(data: T) -> Self {
         Self {
-            data: Arc::new(Mutex::new(Arc::new(data))),
-            replicas: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            inner: Arc::new(Mutex::new(ReplicatedInner {
+                data: Arc::new(data),
+                replicas: std::collections::BTreeMap::new(),
+            })),
         }
     }
 
@@ -120,44 +126,52 @@ impl<T> LazyNumaReplicated<T> {
         F: FnOnce(&mut T),
         T: Clone,
     {
-        let mut replicas = self.replicas.lock().unwrap();
-        let mut data = self.data.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         // Drop cached owners before testing uniqueness. Live workers keep their
         // snapshots, so replacements cannot invalidate their weights.
-        replicas.clear();
-        f(Arc::make_mut(&mut data));
-        // Workers retain immutable snapshots until refreshed. A replacement
-        // never invalidates their pointers or mutates weights they are reading.
-        replicas.clear();
+        inner.replicas.clear();
+        f(Arc::make_mut(&mut inner.data));
     }
 
     fn replace(&self, value: T) {
-        let mut replicas = self.replicas.lock().unwrap();
-        *self.data.lock().unwrap() = Arc::new(value);
-        replicas.clear();
+        let mut inner = self.inner.lock().unwrap();
+        inner.data = Arc::new(value);
+        inner.replicas.clear();
+    }
+
+    fn snapshot(&self) -> Arc<T> {
+        Arc::clone(&self.inner.lock().unwrap().data)
+    }
+
+    fn replicas_snapshot(&self) -> Vec<Arc<T>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .replicas
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn share_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub(crate) fn get(&self, token: crate::thread::NumaReplicatedAccessToken) -> Arc<T>
     where
         T: NumaReplicable,
     {
-        let mut replicas = self.replicas.lock().unwrap();
-        Arc::clone(replicas.entry(token.numa_id()).or_insert_with(|| {
-            let data = self.data.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        let data = Arc::clone(&inner.data);
+        Arc::clone(inner.replicas.entry(token.numa_id()).or_insert_with(|| {
             if token.numa_id() == 0 {
-                Arc::clone(&data)
+                data
             } else {
                 Arc::new(data.replicate(token.numa_id()))
             }
         }))
-    }
-}
-
-impl<T> core::ops::Deref for LazyNumaReplicated<T> {
-    type Target = Arc<Mutex<Arc<T>>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.data
     }
 }
 
@@ -194,6 +208,9 @@ pub struct Engine {
 
     // Shared history tables between threads (C++ SharedHistories)
     shared_histories: Arc<SharedHistories>,
+
+    // Have histories and tt been modified since the last clear?
+    dirty: bool,
 
     // Callbacks
     update_context: Arc<RwLock<ThreadUpdateContext>>,
@@ -293,6 +310,7 @@ impl Engine {
             thread_pool_data,
             search_control,
             shared_histories,
+            dirty: false,
             update_context,
             on_verify_network: None,
         };
@@ -312,19 +330,12 @@ impl Engine {
         }
 
         // Build and install the default network, then (re)initialise threads.
-        // Mirrors `network = get_default_network(); threads.clear();
-        // threads.ensure_network_replicated(); resize_threads();`
         let default_network = analysis_network.unwrap_or_else(|| engine.get_default_network());
         engine.network = LazyNumaReplicated::new(default_network);
-        engine.thread_pool_data.write().unwrap().clear();
-        engine
-            .thread_pool_data
-            .read()
-            .unwrap()
-            .ensure_network_replicated();
 
         // Resize threads to initialize the thread pool properly
         engine.try_resize_threads()?;
+        engine.dirty = false;
 
         Ok(engine)
     }
@@ -475,11 +486,21 @@ impl Engine {
         let result = match name.to_ascii_lowercase().as_str() {
             "hash" => {
                 let mb = self.options.read().unwrap().get_int("Hash", 16) as usize;
-                self.try_set_tt_size(mb).map(|()| Vec::new())
+                if self.dirty || self.tt.read().unwrap().size() != mb {
+                    self.try_set_tt_size(mb).map(|()| Vec::new())
+                } else {
+                    Ok(Vec::new())
+                }
             }
-            "threads" => self
-                .try_resize_threads()
-                .map(|()| vec![self.thread_allocation_information_as_string()]),
+            "threads" => {
+                let requested = self.options.read().unwrap().get_int("Threads", 1) as usize;
+                if self.dirty || self.thread_pool_data.read().unwrap().num_threads() != requested {
+                    self.try_resize_threads()
+                        .map(|()| vec![self.thread_allocation_information_as_string()])
+                } else {
+                    Ok(vec![self.thread_allocation_information_as_string()])
+                }
+            }
             "clear hash" => {
                 self.search_clear();
                 Ok(Vec::new())
@@ -579,6 +600,7 @@ impl Engine {
     }
 
     fn start_search(&mut self, limits: LimitsType) {
+        self.dirty = true;
         // Use the shared thread pool data that the Workers also use
         {
             // READ guard, not write. `start_thinking` and `set_stop` both take `&self`
@@ -625,7 +647,7 @@ impl Engine {
     }
 
     /// Wait for search to finish (blocking)
-    pub fn wait_for_search_finished(&mut self) {
+    pub fn wait_for_search_finished(&self) {
         if let Some(main_thread) = self.thread_pool_data.read().unwrap().main_thread() {
             main_thread.wait_for_search_finished();
         }
@@ -723,14 +745,7 @@ impl Engine {
             Arc::clone(&self.options),
             Arc::clone(&self.thread_pool_data),
             Arc::clone(&self.tt),
-            {
-                // Share the network: a LazyNumaReplicated wrapper over the same
-                // Arc<Mutex<Network>> data.
-                Arc::new(LazyNumaReplicated {
-                    data: Arc::clone(&self.network.data),
-                    replicas: Arc::clone(&self.network.replicas),
-                })
-            },
+            Arc::new(self.network.share_handle()),
             Arc::clone(&self.search_control),
             Arc::clone(&self.shared_histories),
         );
@@ -749,6 +764,7 @@ impl Engine {
         let mut pool = self.thread_pool_data.write().unwrap();
         pool.shutdown();
         *pool = replacement;
+        self.dirty = false; // replacement clears histories, try_resize clears tt
         Ok(())
     }
 
@@ -785,6 +801,18 @@ impl Engine {
     pub fn search_clear(&mut self) {
         self.wait_for_search_finished();
 
+        // Reinitialise Syzygy tablebases if a path is set. Re-initialising frees the mapped
+        // files, so several Engine instances in one process are not supported (same limitation
+        // as upstream engine.cpp).
+        let syzygy_path = self.options.read().unwrap().get_string("SyzygyPath", "");
+        if !syzygy_path.is_empty() {
+            syzygy::init(&syzygy_path);
+        }
+
+        if !self.dirty {
+            return;
+        }
+
         // Clear the transposition table
         self.tt
             .write()
@@ -794,13 +822,7 @@ impl Engine {
         // Clear thread-specific tables
         self.thread_pool_data.write().unwrap().clear();
 
-        // Reinitialise Syzygy tablebases if a path is set. Re-initialising frees the mapped
-        // files, so several Engine instances in one process are not supported (same limitation
-        // as upstream engine.cpp).
-        let syzygy_path = self.options.read().unwrap().get_string("SyzygyPath", "");
-        if !syzygy_path.is_empty() {
-            syzygy::init(&syzygy_path);
-        }
+        self.dirty = false;
     }
 
     /// Set callback for position updates with no legal moves
@@ -863,21 +885,14 @@ impl Engine {
         // C++ hands `Network::verify` the same callback the UCI layer installed,
         // so every line it produces is wrapped in `info string`. It emits no
         // "Network verified" message.
-        let network = self.network.lock().unwrap();
+        let network = self.network.snapshot();
         match self.on_verify_network {
             Some(ref verify_fn) => network.try_verify(&file, &|s: &str| verify_fn(s)),
             None => network.try_verify(&file, &|_: &str| {}),
         }?;
         drop(network);
 
-        let replicas: Vec<_> = self
-            .network
-            .replicas
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let replicas = self.network.replicas_snapshot();
         if let Some(ref verify_fn) = self.on_verify_network {
             for (index, network) in replicas.iter().enumerate() {
                 let mut message = format!("Network replica {}: ", index + 1);
@@ -957,7 +972,7 @@ impl Engine {
         self.wait_for_search_finished();
         let file = if file == "<empty>" { "" } else { file };
 
-        if !self.network.lock().unwrap().is_loaded_for(file) {
+        if !self.network.snapshot().is_loaded_for(file) {
             let mut network = Network::new();
             network.load(&self.binary_directory, file.to_string())?;
             self.network.replace(network);
@@ -995,7 +1010,7 @@ impl Engine {
         let _ = trace_pos.set_fen(&self.fen(), is_chess960);
 
         // Get the network for evaluation
-        let network = self.network.lock().unwrap();
+        let network = self.network.snapshot();
 
         // C++: `sync_cout << "\n" << Eval::trace(p, *network) << sync_endl`.
         // The leading newline belongs to the *caller*; `Eval::trace` itself also
@@ -1506,14 +1521,14 @@ pub(crate) mod tests {
         }
         let network = LazyNumaReplicated::new(Value(7));
         let first = network.get(crate::thread::NumaReplicatedAccessToken::new(0));
-        assert!(Arc::ptr_eq(&first, &network.lock().unwrap()));
+        assert!(Arc::ptr_eq(&first, &network.snapshot()));
         let same = network.get(crate::thread::NumaReplicatedAccessToken::new(0));
         assert!(Arc::ptr_eq(&first, &same));
         network.modify_and_replicate(|value| value.0 = 9);
         assert_eq!(first.0, 7);
         let next = network.get(crate::thread::NumaReplicatedAccessToken::new(0));
         assert_eq!(next.0, 9);
-        assert!(Arc::ptr_eq(&next, &network.lock().unwrap()));
+        assert!(Arc::ptr_eq(&next, &network.snapshot()));
         let other = network.get(crate::thread::NumaReplicatedAccessToken::new(1));
         assert!(!Arc::ptr_eq(&next, &other));
     }

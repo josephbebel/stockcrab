@@ -5,6 +5,22 @@ bench node count are pinned together in [`config/upstream.env`](../config/upstre
 The network comes from [Stockfish's network host](https://tests.stockfishchess.org/api/nn/nn-f12a5c2e781c.nnue)
 through `scripts/fetch-net.sh`.
 
+## 2026-12-21 — `a7af0dc9` to `10aa82cd`
+
+The network stays at `nn-f12a5c2e781c.nnue`. The depth-13 bench at Hash 16 and
+Threads 1 matches C++ at 2,253,975 nodes and all 639 normalized search records.
+
+| Upstream commit | Rust treatment |
+|---|---|
+| `7e90d708` | Track an `Engine::dirty` flag to skip redundant TT/history clears on startup, `search_clear`, and unchanged `Hash`/`Threads` options; clear workers in `Worker::new` instead of re-clearing in `ThreadPool::try_set`; add `TranspositionTable::size` and make `Engine::wait_for_search_finished` take `&self`. |
+| `d3d96775` | Search all winning (or all losing) root moves together when `rootInTB`, and promote the best `tb_rank` move unless the best move has an exact mate score (`same_tb_group`, `promote_best_tb_move`). |
+| `1dcf318b` | No change: Rust's `Network` is a small handle whose feature transformer is parsed directly into shared huge-page memory on Unix (`load_into_shared`). |
+| `b1663e8c` | C++ Makefile WebAssembly/macOS fix; no Rust counterpart. |
+| `6b78dea3` | Compute the per-chunk `valid` mask from `index < n` in `quiet_router::route_quiets`. |
+| `3ce968fa` | Fold move-ordering piece value multipliers at compile time, add a two-move fast path and skip partitioning when `limit == i32::MIN` in `partial_insertion_sort`, use AVX2 `movemask` + `popcnt` in `ranking_move_sorter`, simplify AVX2 `SqrClippedReLU::propagate_pair` with `sra` + `max_epi8`, make `Network::layer_stack` branchless, flatten `NetworkArchitecture::propagate_layers` stack buffers, simplify `Position::compute_threats`, replace `lmr_divisor` with `lmr_history` reciprocal multiplication, use unsigned `reduction_scale`, and read TT `depth8` before loading the remaining entry fields. (The GCC-only inline `asm` barrier in `AffineTransformSparseInput` does not apply to LLVM.) |
+| `83a8f8c6` | No change: `src/zobrist.rs` already omits redundant 64-bit masks. |
+| `10aa82cd` | Simplify `geometry::find_closest` to `occupied & !(o - 0x0303_0303_0303_0303)`. (The C++ Makefile `-funroll-loops` tweak does not apply to Rust.) |
+
 ## 2026-12-20 — `feb944e2` to `a7af0dc9`
 
 The depth-13 bench at Hash 16 and Threads 1 matches C++ at 2,253,975 nodes and

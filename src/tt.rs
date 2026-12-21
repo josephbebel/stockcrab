@@ -254,24 +254,20 @@ impl TTEntry {
     /// Extract data from the TT entry. We have to convert TT internal bitfields
     /// to external types.
     pub fn read(&self) -> TTData {
-        self.read_occupied().0
+        self.read_with_depth(self.depth8.load(Ordering::Relaxed))
     }
 
-    /// `read` plus the occupancy check, from a single load of each field.
+    /// Extract data from the TT entry using a previously loaded `depth8`.
     #[inline(always)]
-    fn read_occupied(&self) -> (TTData, bool) {
-        let depth8 = self.depth8.load(Ordering::Relaxed);
-        let gen_bound8 = self.gen_bound8.load(Ordering::Relaxed);
-        (
-            TTData::new(
-                Move(self.move16.load(Ordering::Relaxed)),
-                self.value16.load(Ordering::Relaxed) as Value,
-                self.eval16.load(Ordering::Relaxed) as Value,
-                DEPTH_NONE + depth8 as Depth,
-                Bound::from_bits_truncate((gen_bound8 & BOUND_MASK) >> BOUND_SHIFT),
-                (gen_bound8 & PV_MASK) != 0,
-            ),
-            depth8 != 0,
+    fn read_with_depth(&self, stored_depth: u8) -> TTData {
+        let flags = self.gen_bound8.load(Ordering::Relaxed);
+        TTData::new(
+            Move(self.move16.load(Ordering::Relaxed)),
+            self.value16.load(Ordering::Relaxed) as Value,
+            self.eval16.load(Ordering::Relaxed) as Value,
+            DEPTH_NONE + stored_depth as Depth,
+            Bound::from_bits_truncate((flags & BOUND_MASK) >> BOUND_SHIFT),
+            (flags & PV_MASK) != 0,
         )
     }
 
@@ -361,6 +357,15 @@ pub unsafe trait ThreadPool {
     }
 }
 
+/// Wrapper around `*mut Cluster` so worker closures preserve pointer provenance
+/// without round-tripping through `usize`.
+#[derive(Copy, Clone)]
+struct SendClusterPtr(*mut Cluster);
+
+// SAFETY: `TranspositionTable::clear` partitions the allocation into disjoint chunks across
+// worker threads and waits for all workers to finish while holding `&mut self`.
+unsafe impl Send for SendClusterPtr {}
+
 /// The transposition table itself.
 /// Uses large page memory allocation for better performance when available.
 ///
@@ -371,8 +376,8 @@ pub unsafe trait ThreadPool {
 /// prefetched when possible.
 pub struct TranspositionTable {
     cluster_count: usize,
-    table: Option<LargePageAllocator>, // Custom allocator for large pages
-    table_ptr: *mut Cluster,           // Direct pointer to the table
+    table: LargePageAllocator, // Custom allocator for large pages
+    table_ptr: *mut Cluster,   // Direct pointer to the table
     generation8: AtomicU8,
     /// Set once by `new_search` for internal search probes, and by public probes.
     /// Search uses a private probe path after establishing its session.
@@ -409,7 +414,7 @@ impl TranspositionTable {
         Ok(Self {
             cluster_count: 1,
             table_ptr: allocator.as_ptr() as *mut Cluster,
-            table: Some(allocator),
+            table: allocator,
             generation8: AtomicU8::new(0),
             dirty: AtomicBool::new(false),
             layout: TTLayout::default(),
@@ -459,7 +464,7 @@ impl TranspositionTable {
             thread_count: threads.num_threads(),
             thread_to_numa: threads.get_bound_thread_to_numa_node(),
         };
-        if self.table.is_some() && !self.dirty.load(Ordering::Relaxed) && self.layout == layout {
+        if !self.dirty.load(Ordering::Relaxed) && self.layout == layout {
             self.generation8.store(0, Ordering::Relaxed);
             return Ok(());
         }
@@ -474,7 +479,7 @@ impl TranspositionTable {
         self.cluster_count = cluster_count;
         self.table_ptr = allocator.as_ptr() as *mut Cluster;
         // Drop the old table before faulting in the replacement.
-        self.table = Some(allocator);
+        self.table = allocator;
         self.layout = layout;
 
         // The pages are fresh (zero) but still untouched: wipe them in `clear` so that the
@@ -488,7 +493,7 @@ impl TranspositionTable {
     pub fn clear(&mut self, threads: &impl ThreadPool) {
         self.generation8.store(0, Ordering::Relaxed);
         // Never written since the last wipe: already all zero (see `dirty`).
-        if !*self.dirty.get_mut() && self.table.is_some() && self.layout.size_bytes != 0 {
+        if !*self.dirty.get_mut() && self.layout.size_bytes != 0 {
             return;
         }
         let mut thread_count = 0;
@@ -498,8 +503,8 @@ impl TranspositionTable {
                 self.zero_all();
                 return;
             }
-            // Capture the raw pointer as usize so it can be sent safely
-            let ptr_addr = self.table_ptr as usize;
+            // Send the raw pointer with provenance intact.
+            let table_ptr = SendClusterPtr(self.table_ptr);
 
             // To promote good NUMA distribution (esp. with huge pages), we permute
             // threads so that all threads in a NUMA node clear a contiguous region
@@ -519,8 +524,7 @@ impl TranspositionTable {
                     self.cluster_count - start
                 };
                 threads.run_on_thread(order[i], move || {
-                    // Reconstruct the pointer inside the closure
-                    let ptr = ptr_addr as *mut Cluster;
+                    let ptr = table_ptr;
                     // SAFETY: `start + len <= cluster_count` (chunks partition `0..cluster_count`), so
                     // the written range lies inside the `cluster_count * 32`-byte allocation; chunks are
                     // disjoint across threads, and `clear` waits for all threads before returning while it
@@ -529,7 +533,7 @@ impl TranspositionTable {
                     unsafe {
                         // Zero the entire chunk in one go (memset), like C++
                         ptr::write_bytes(
-                            ptr.add(start) as *mut u8,
+                            ptr.0.add(start) as *mut u8,
                             0u8,
                             len * mem::size_of::<Cluster>(),
                         );
@@ -620,6 +624,11 @@ impl TranspositionTable {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    /// Returns the size of the transposition table, measured in megabytes.
+    pub fn size(&self) -> usize {
+        self.cluster_count * mem::size_of::<Cluster>() / (1024 * 1024)
+    }
+
     /// Number of allocated clusters (`mbSize * 1024 * 1024 / sizeof(Cluster)`).
     /// Introspection accessor: used by `tests/regression_parity.rs` to verify
     /// that `setoption name Hash value N` actually resizes the table.
@@ -675,9 +684,13 @@ impl TranspositionTable {
             let entry = unsafe { entries.get_unchecked(i) };
             // This gap is the main place for read races.
             // After `read()` completes, that copy is final, but may be self-inconsistent.
-            let (data, occupied) = entry.read_occupied();
-            if occupied {
-                return (true, data, TTWriter::new(cluster, i));
+            let depth = entry.depth8.load(Ordering::Relaxed);
+            if depth != 0 {
+                return (
+                    true,
+                    entry.read_with_depth(depth),
+                    TTWriter::new(cluster, i),
+                );
             }
 
             return (false, TTData::none(), TTWriter::new(cluster, i));

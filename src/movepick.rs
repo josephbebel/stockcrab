@@ -21,8 +21,6 @@
 //! new legal move on every call, until there are no moves left.
 //! MovePicker attempts to return the moves which are most likely to get a cut-off first.
 
-use core::ptr::NonNull;
-
 use crate::bitboard_fast::square_bb_pub;
 use crate::history::*;
 use crate::movegen::{
@@ -31,6 +29,20 @@ use crate::movegen::{
 };
 use crate::position::Position;
 use crate::types::*;
+
+/// Fold the move-ordering weights into the lookup tables at compile time.
+const fn scaled_piece_value<const SCALE: i32>() -> [i32; PIECE_NB] {
+    let mut values = [0; PIECE_NB];
+    let mut i = 0;
+    while i < PIECE_NB {
+        values[i] = SCALE * PIECE_VALUE[i];
+        i += 1;
+    }
+    values
+}
+
+const SCALED_PIECE_VALUE_7: [i32; PIECE_NB] = scaled_piece_value::<7>();
+const SCALED_PIECE_VALUE_20: [i32; PIECE_NB] = scaled_piece_value::<20>();
 
 // This is the Rust equivalent of Stockfish's USE_AVX512 MoveSorter.  The
 // compile-time feature check keeps the portable build free of AVX-512 code;
@@ -268,28 +280,23 @@ mod quiet_router {
         let lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(all));
         let odd = _mm512_slli_epi32::<1>(lanes);
         let even = _mm512_add_epi32(odd, _mm512_set1_epi32(1));
-        let mut valid: u64 = if n == 64 { !0 } else { (1u64 << n) - 1 };
 
         for i in (0..n).step_by(16) {
             // The masked loads touch only `dst[i..n]`. Each record's move dword includes the
             // padding after `mv`; it is carried along and stored back into the same padding.
+            let index = _mm512_add_epi32(lanes, _mm512_set1_epi32(i as i32));
+            let valid = _mm512_cmplt_epi32_mask(index, _mm512_set1_epi32(n as i32));
             let lo = _mm512_maskz_loadu_epi64(valid as __mmask8, dst.add(i).cast());
-            let hi = if n > i + 8 {
-                _mm512_maskz_loadu_epi64((valid >> 8) as __mmask8, dst.add(i + 8).cast())
-            } else {
-                _mm512_setzero_si512()
-            };
+            let hi =
+                _mm512_maskz_loadu_epi64((valid >> 8) as __mmask8, dst.add((i + 8).min(n)).cast());
             moves[i / 16] = _mm512_permutex2var_epi32(lo, odd, hi);
             let v = _mm512_permutex2var_epi32(lo, even, hi);
-            let keep =
-                _mm512_mask_cmpge_epi32_mask(valid as __mmask16, v, _mm512_set1_epi32(limit));
-            valid >>= 16;
+            let keep = _mm512_mask_cmpge_epi32_mask(valid, v, _mm512_set1_epi32(limit));
             scores[i / 16] = v;
             selected |= u64::from(keep) << i;
 
             // The maximum possible quiet move score is 624000 thus every key fits
             // in the 32-bit range (64 * 624000 + 63 ~= 40M).
-            let index = _mm512_add_epi32(lanes, _mm512_set1_epi32(i as i32));
             let key = _mm512_sub_epi32(_mm512_slli_epi32::<6>(v), index);
             // count <= i, so the 16 stored lanes stay within `keys`.
             _mm512_storeu_si512(
@@ -400,6 +407,40 @@ mod ranking_move_sorter {
         #[inline(always)]
         unsafe fn write_ranked<const N: usize>(&self, dst: *mut ExtMove, n: usize) {
             let vals: &[i32; N] = self.values.first_chunk().expect("N <= MAX_ELEMENTS");
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                use core::arch::x86_64::*;
+                const { assert!(N.is_multiple_of(8)) };
+                // SAFETY: AVX2 is enabled by the enclosing cfg gate; `vals` has `N` i32s
+                // (a multiple of 8). Ranks of the first `n` moves form a permutation of 0..n,
+                // as every other value is `i32::MIN`, and `moves[..n]` are initialized.
+                unsafe {
+                    let mut vecs = [_mm256_setzero_si256(); 4];
+                    let mut indices = [_mm256_setzero_si256(); 4];
+                    let chunks = N / 8;
+                    let base_idx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                    for k in 0..chunks {
+                        vecs[k] = _mm256_loadu_si256(vals.as_ptr().add(k * 8).cast());
+                        indices[k] = _mm256_add_epi32(base_idx, _mm256_set1_epi32((k * 8) as i32));
+                    }
+                    for i in 0..n {
+                        let v = self.values[i];
+                        debug_assert!(v > i32::MIN);
+                        let vv = _mm256_set1_epi32(v);
+                        let vi = _mm256_set1_epi32(i as i32);
+                        let mut rank = 0usize;
+                        // Count one sign bit per comparison, including earlier moves tied with v.
+                        for k in 0..chunks {
+                            let thresh = _mm256_add_epi32(vv, _mm256_cmpgt_epi32(vi, indices[k]));
+                            let above = _mm256_cmpgt_epi32(vecs[k], thresh);
+                            rank += (_mm256_movemask_ps(_mm256_castsi256_ps(above)) as u32)
+                                .count_ones() as usize;
+                        }
+                        dst.add(rank).write(self.moves[i].assume_init());
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             for i in 0..n {
                 let v = self.values[i];
                 debug_assert!(v > i32::MIN);
@@ -465,19 +506,23 @@ enum Stage {
 // MovePicker - Incrementally generates and orders moves
 // ---------------------------------------------------------------------------
 
-/// MovePicker incrementally generates and orders moves.
+/// Borrowed position and history tables passed into [`MovePicker::next_move`].
 ///
-/// Uses NonNull pointers for niche optimization (`Option<NonNull<T>>` is 8 bytes vs 16 for Option<*const T>).
-/// SAFETY: All pointers must remain valid for the lifetime of MovePicker.
-/// This is guaranteed because the search functions own these resources.
-pub struct MovePicker<'a> {
-    pos: NonNull<Position>,
-    main_history: Option<NonNull<ButterflyHistory>>,
-    low_ply_history: Option<NonNull<LowPlyHistory>>,
-    // capture_history is always set by both constructors (new_main and new_probcut)
-    capture_history: NonNull<CapturePieceToHistory>,
-    continuation_history: Option<&'a [&'a PieceToHistory]>,
-    pawn_history: Option<NonNull<AtomicPawnHistoryEntry>>,
+/// Passing these per call instead of storing raw pointers inside `MovePicker` avoids
+/// aliasing `Position` and worker-owned history tables across `do_move` and recursive
+/// `search` calls, and keeps `MovePicker` 48 bytes smaller per stack frame.
+#[derive(Copy, Clone)]
+pub struct MovePickerContext<'a> {
+    pub pos: &'a Position,
+    pub main_history: &'a ButterflyHistory,
+    pub low_ply_history: &'a LowPlyHistory,
+    pub capture_history: &'a CapturePieceToHistory,
+    pub continuation_history: &'a [&'a PieceToHistory],
+    pub pawn_history: &'a AtomicPawnHistoryEntry,
+}
+
+/// MovePicker incrementally generates and orders moves.
+pub struct MovePicker {
     tt_move: Move,
     threshold: i32,
     depth: Depth,
@@ -497,36 +542,12 @@ pub struct MovePicker<'a> {
     end_bad_moves: usize,
 }
 
-impl<'a> MovePicker<'a> {
+impl MovePicker {
     /// Constructor for main search and quiescence search.
     ///
     /// Not inlined, to match the C++ constructor being a separate function.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the position pointer and all history table pointers
-    /// remain valid for the lifetime of the MovePicker instance. `pos`, `main_history`,
-    /// `low_ply_history`, `capture_history` and `pawn_history` must be valid non-null pointers,
-    /// `0 <= ply < MAX_PLY`, and `continuation_history` must hold at least 6 entries for the main
-    /// search (indices 0..=3 and 5 are read unchecked) and at least 1 for quiescence and evasions.
     #[inline(never)]
-    pub unsafe fn new_main(
-        pos: *const Position,
-        tt_move: Move,
-        depth: Depth,
-        main_history: *const ButterflyHistory,
-        low_ply_history: *const LowPlyHistory,
-        capture_history: *const CapturePieceToHistory,
-        continuation_history: &'a [&'a PieceToHistory],
-        pawn_history: *const AtomicPawnHistoryEntry,
-        ply: i32,
-    ) -> Self {
-        // Debug validations for position state
-        debug_assert!(!pos.is_null(), "Position pointer cannot be null");
-
-        // SAFETY: pos is guaranteed to be valid by the caller
-        let pos_ref = unsafe { &*pos };
-
+    pub fn new_main(pos: &Position, tt_move: Move, depth: Depth, ply: i32) -> Self {
         debug_assert!(
             (0..MAX_PLY).contains(&ply),
             "Ply must be reasonable (0-{}), got {}",
@@ -539,7 +560,7 @@ impl<'a> MovePicker<'a> {
             depth
         );
 
-        let first_stage = if pos_ref.checkers() != 0 {
+        let first_stage = if pos.checkers() != 0 {
             Stage::Evasion
         } else if depth > 0 {
             Stage::GoodCapture
@@ -547,24 +568,13 @@ impl<'a> MovePicker<'a> {
             Stage::QSearch
         };
 
-        let stage = if tt_move != Move::none() && pos_ref.legal(tt_move) {
+        let stage = if tt_move != Move::none() && pos.legal(tt_move) {
             Stage::TT
         } else {
             Stage::InitFirstStage
         };
 
-        // Convert raw pointers to NonNull (niche optimization: Option<NonNull<T>> is 8 bytes)
-        // SAFETY: Caller guarantees pointers are non-null
         MovePicker {
-            // SAFETY: `pos` came from the caller's `*const Position`, which the `new_main` contract requires to be non-null
-            // (already dereferenced above) and to outlive the picker.
-            pos: unsafe { NonNull::new_unchecked(pos as *mut _) },
-            main_history: NonNull::new(main_history as *mut _),
-            low_ply_history: NonNull::new(low_ply_history as *mut _),
-            // SAFETY: capture_history is always provided and non-null
-            capture_history: unsafe { NonNull::new_unchecked(capture_history as *mut _) },
-            continuation_history: Some(continuation_history),
-            pawn_history: NonNull::new(pawn_history as *mut _),
             tt_move,
             threshold: 0,
             depth,
@@ -572,10 +582,7 @@ impl<'a> MovePicker<'a> {
             stage,
             first_stage,
             skip_quiets: false,
-            // PERF: MaybeUninit avoids 2KB zero-init (matches C++ behavior)
-            // SAFETY: an array of `MaybeUninit<ExtMove>` needs no initialization, so `uninit().assume_init()` is valid;
-            // slots are only read after `write` (see `get_move`/`get_value` callers).
-            moves: unsafe { core::mem::MaybeUninit::uninit().assume_init() },
+            moves: [const { core::mem::MaybeUninit::uninit() }; MOVE_LIST_CAPACITY],
             cur: 0,
             end_cur: 0,
             end_bad_captures: 0,
@@ -583,56 +590,28 @@ impl<'a> MovePicker<'a> {
         }
     }
 
-    /// Constructor for ProbCut: generates captures with SEE >= threshold
-    /// NOT inlined to match C++ (MovePicker constructor is a separate function)
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the position pointer and capture_history pointer
-    /// remain valid for the lifetime of the MovePicker instance.
+    /// Constructor for ProbCut: generates captures with SEE >= threshold.
+    /// NOT inlined to match C++ (MovePicker constructor is a separate function).
     ///
     /// The side to move must not be in check (`pos.checkers() == 0`); this is only
     /// checked by a debug assertion.
     #[inline(never)]
-    pub unsafe fn new_probcut(
-        pos: *const Position,
-        tt_move: Move,
-        threshold: i32,
-        capture_history: *const CapturePieceToHistory,
-    ) -> Self {
-        debug_assert!(!pos.is_null(), "Position pointer cannot be null");
-
-        // SAFETY: pos is guaranteed to be valid by the caller
-        let pos_ref = unsafe { &*pos };
-
+    pub fn new_probcut(pos: &Position, tt_move: Move, threshold: i32) -> Self {
         debug_assert!(
-            pos_ref.checkers() == 0,
+            pos.checkers() == 0,
             "ProbCut MovePicker cannot be created when king is in check (checkers = {:#018x})",
-            pos_ref.checkers()
+            pos.checkers()
         );
 
         // Per af181d9f: removed SEE check from TT move condition
         let first_stage = Stage::Probcut;
-        let stage = if tt_move != Move::none()
-            && pos_ref.capture_stage(tt_move)
-            && pos_ref.legal(tt_move)
-        {
+        let stage = if tt_move != Move::none() && pos.capture_stage(tt_move) && pos.legal(tt_move) {
             Stage::TT
         } else {
             Stage::InitFirstStage
         };
 
-        // Convert raw pointers to NonNull (niche optimization: Option<NonNull<T>> is 8 bytes)
         MovePicker {
-            // SAFETY: `pos` came from the caller's `*const Position`, which the `new_probcut` contract requires to be non-null
-            // (already dereferenced above) and to outlive the picker.
-            pos: unsafe { NonNull::new_unchecked(pos as *mut _) },
-            main_history: None,
-            low_ply_history: None,
-            // SAFETY: capture_history is always provided and non-null
-            capture_history: unsafe { NonNull::new_unchecked(capture_history as *mut _) },
-            continuation_history: None,
-            pawn_history: None,
             tt_move,
             threshold,
             depth: 0,
@@ -640,10 +619,7 @@ impl<'a> MovePicker<'a> {
             stage,
             first_stage,
             skip_quiets: false,
-            // PERF: MaybeUninit avoids 2KB zero-init (matches C++ behavior)
-            // SAFETY: an array of `MaybeUninit<ExtMove>` needs no initialization, so `uninit().assume_init()` is valid;
-            // slots are only read after `write` (see `get_move`/`get_value` callers).
-            moves: unsafe { core::mem::MaybeUninit::uninit().assume_init() },
+            moves: [const { core::mem::MaybeUninit::uninit() }; MOVE_LIST_CAPACITY],
             cur: 0,
             end_cur: 0,
             end_bad_captures: 0,
@@ -700,10 +676,11 @@ impl<'a> MovePicker<'a> {
     /// Captures are ordered by Most Valuable Victim (MVV), preferring captures
     /// with a good history. Quiet moves are ordered using the history tables.
     #[inline(always)]
-    fn generate_and_score_captures(&mut self) -> usize {
-        // SAFETY: pos is guaranteed to be valid by the caller
-        let pos = unsafe { self.pos.as_ref() };
-
+    fn generate_and_score_captures(
+        &mut self,
+        pos: &Position,
+        capture_history: &CapturePieceToHistory,
+    ) -> usize {
         // PERF: Create local MoveList (matches C++ pattern - goes out of scope after scoring)
         let mut ml = MoveList::new(); // move generation
         generate_captures_unchecked(pos, &mut ml);
@@ -729,8 +706,6 @@ impl<'a> MovePicker<'a> {
 
         let mut count = self.cur;
 
-        // SAFETY: capture_history is always set by both constructors (new_main and new_probcut)
-        let capture_history = unsafe { self.capture_history.as_ref() };
         let threats = if ml.is_empty() {
             0
         } else {
@@ -755,11 +730,8 @@ impl<'a> MovePicker<'a> {
             // Score based on MVV-LVA and history - exact match to C++ movepick.cpp
             // Note: For en passant and non-capturing queen promos, captured = NoPiece,
             // so type_of(NoPiece) = NoPieceType and PIECE_VALUE[NoPiece] = 0
-            // SAFETY: captured is a board piece, below PIECE_NB.
-            let value = unsafe {
-                (**CaptureIndex::new(pos, m, threats).entry(capture_history)) as i32
-                    + 7 * *PIECE_VALUE.get_unchecked(captured as usize)
-            };
+            let value = (**CaptureIndex::new(pos, m, threats).entry(capture_history)) as i32
+                + SCALED_PIECE_VALUE_7[captured as usize];
 
             // Per 8551f86e: removed check bonus for captures
 
@@ -778,9 +750,8 @@ impl<'a> MovePicker<'a> {
 
     /// Generate the quiet moves and score them for ordering (C++ `generate_and_score<QUIETS>`).
     #[inline(always)]
-    fn generate_and_score_quiets(&mut self) -> usize {
-        // SAFETY: pos is guaranteed to be valid by the caller
-        let pos = unsafe { self.pos.as_ref() };
+    fn generate_and_score_quiets(&mut self, ctx: &MovePickerContext<'_>) -> usize {
+        let pos = ctx.pos;
 
         // PERF: Create local MoveList (matches C++ pattern - goes out of scope after scoring)
         let mut ml = MoveList::new(); // move generation
@@ -789,31 +760,9 @@ impl<'a> MovePicker<'a> {
         let mut count = self.cur;
         let us = pos.side_to_move();
 
-        // SAFETY: All these histories are always set by new_main constructor.
-        // Quiets are only generated in the GoodCapture stage, which only a new_main picker reaches.
-        // Using unwrap_unchecked to match C++ behavior (no null check).
-        debug_assert!(
-            self.main_history.is_some(),
-            "main_history must be set for scoring quiets"
-        );
-        debug_assert!(
-            self.pawn_history.is_some(),
-            "pawn_history must be set for scoring quiets"
-        );
-        debug_assert!(
-            self.continuation_history.is_some(),
-            "continuation_history must be set for scoring quiets"
-        );
-        // SAFETY: `new_main` sets main_history to a non-null pointer; Stage::GoodCapture only exists on the `new_main` path
-        // (`new_probcut` sets None and never reaches it), and the table outlives the picker per the constructor contract.
-        let main_history = unsafe { self.main_history.unwrap_unchecked().as_ref() };
-        // SAFETY: `us` is 0 or 1.
-        let main_hist = unsafe { main_history.get_unchecked(us as usize) };
-        // SAFETY: same as above for pawn_history: always Some on the `new_main` path that can reach Stage::GoodCapture.
-        let pawn_entry = unsafe { self.pawn_history.unwrap_unchecked().as_ref() };
-        // SAFETY: same as above for continuation_history: always Some on the `new_main` path; the caller passes 6 entries
-        // in the main search.
-        let cont_history = unsafe { self.continuation_history.unwrap_unchecked() };
+        let main_hist = &ctx.main_history[us as usize];
+        let pawn_entry = ctx.pawn_history;
+        let cont_history = ctx.continuation_history;
 
         // Compute threat bitboards for move ordering
         // Per 20bc1955: extended to include Pawn (=0) and King
@@ -854,15 +803,8 @@ impl<'a> MovePicker<'a> {
             )
         };
         // Low ply history row for this ply, if the table is in use (loop invariant).
-        let lph_row = if self.ply < LOW_PLY_HISTORY_SIZE as i32 {
-            self.low_ply_history.map(|lph| {
-                // SAFETY: lph is a valid table pointer per the constructor contract and `self.ply` was just checked
-                // to be < LOW_PLY_HISTORY_SIZE (and is non-negative: it is a search ply).
-                unsafe { lph.as_ref().get_unchecked(self.ply as usize) }
-            })
-        } else {
-            None
-        };
+        let lph_row = (self.ply < LOW_PLY_HISTORY_SIZE as i32)
+            .then(|| &ctx.low_ply_history[self.ply as usize]);
 
         for &m in ml.as_slice() {
             let from = m.from_sq();
@@ -874,63 +816,30 @@ impl<'a> MovePicker<'a> {
             // so we don't assert that the destination square is empty
 
             // History scores - exact match to C++ lines 160-166
-            // SAFETY: m.raw() is a u16, within the UINT_16_HISTORY_SIZE row.
             // Per 7b7a9485: use m.raw() instead of from_to(m)
-            let mut value = unsafe { 2 * (**main_hist.get_unchecked(m.raw() as usize)) as i32 };
+            let mut value = 2 * (*main_hist[m.raw() as usize]) as i32;
             // pawn_entry is already the entry for this position
-            // SAFETY: pc < 16 (Piece) and to < 64 (Square) are in bounds of the [PIECE_NB][SQUARE_NB] pawn entry.
-            value += unsafe {
-                2 * (pawn_entry
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get()) as i32
-            };
+            value += 2 * pawn_entry[pc as usize][to as usize].get() as i32;
 
             // Continuation history - C++ accesses fixed indices without bounds checking
             // We access the exact same indices: 0, 1, 2, 3, and 5 (skipping 4)
-            // SAFETY: main-search callers pass a 6-element array (debug_assert before the loop), so indices 0..=3 and 5
-            // are in bounds; pc < 16 and to < 64.
-            unsafe {
-                value += ch0
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get() as i32;
-                value += ch1
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get() as i32;
-                value += ch2
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get() as i32;
-                value += ch3
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get() as i32;
-                value += ch5
-                    .get_unchecked(pc as usize)
-                    .get_unchecked(to as usize)
-                    .get() as i32;
-            }
+            value += ch0[pc as usize][to as usize].get() as i32;
+            value += ch1[pc as usize][to as usize].get() as i32;
+            value += ch2[pc as usize][to as usize].get() as i32;
+            value += ch3[pc as usize][to as usize].get() as i32;
+            value += ch5[pc as usize][to as usize].get() as i32;
 
             // Penalty for moving to a square threatened by a lesser piece,
             // or bonus for escaping an attack by a lesser piece.
-            // Upstream (SF18): v = 20 * (bool(threat & from) - bool(threat & to))
-            // SAFETY: pt is masked to 0..=7 (pc & 7), and `threats` has 8 entries.
-            let threat_bb = unsafe { *threats.get_unchecked(pt as usize) };
-            let from_threatened = ((threat_bb & square_bb_pub(from)) != 0) as i32;
-            let to_threatened = ((threat_bb & square_bb_pub(to)) != 0) as i32;
-            let v = 20 * (from_threatened - to_threatened);
-            // SAFETY: make_piece returns 0-15 (PIECE_NB = 16)
-            value +=
-                unsafe { *PIECE_VALUE.get_unchecked(make_piece(Color::White, pt) as usize) } * v;
+            let threat_bb = threats[pt as usize];
+            let delta = ((threat_bb & square_bb_pub(from)) != 0) as i32
+                - ((threat_bb & square_bb_pub(to)) != 0) as i32;
+            value += SCALED_PIECE_VALUE_20[make_piece(Color::White, pt) as usize] * delta;
 
             // Low ply history bonus - exact match to C++ lines 180-181
             // Per 7b7a9485: use m.raw() instead of from_to(m)
             if let Some(row) = lph_row {
-                // SAFETY: m.raw() is a u16, within UINT_16_HISTORY_SIZE.
-                value +=
-                    unsafe { 8 * (**row.get_unchecked(m.raw() as usize)) as i32 / (1 + self.ply) };
+                value += 8 * (*row[m.raw() as usize]) as i32 / (1 + self.ply);
             }
 
             // bonus for checks
@@ -953,9 +862,8 @@ impl<'a> MovePicker<'a> {
 
     /// Generate the evasions and score them for ordering (C++ `generate_and_score<EVASIONS>`).
     #[inline(always)]
-    fn generate_and_score_evasions(&mut self) -> usize {
-        // SAFETY: pos is guaranteed to be valid by the caller
-        let pos = unsafe { self.pos.as_ref() };
+    fn generate_and_score_evasions(&mut self, ctx: &MovePickerContext<'_>) -> usize {
+        let pos = ctx.pos;
 
         // PERF: Create local MoveList (matches C++ pattern - goes out of scope after scoring)
         let mut ml = MoveList::new(); // move generation
@@ -964,35 +872,17 @@ impl<'a> MovePicker<'a> {
         let mut count = self.cur;
         let us = pos.side_to_move();
 
-        // SAFETY: main_history and continuation_history are always set by new_main constructor.
-        // Evasions are only generated for first_stage Evasion, which only new_main sets.
-        // Using unwrap_unchecked to match C++ behavior (no null check).
-        debug_assert!(
-            self.main_history.is_some(),
-            "main_history must be set for scoring evasions"
-        );
-        debug_assert!(
-            self.continuation_history.is_some(),
-            "continuation_history must be set for scoring evasions"
-        );
         debug_assert!(
             pos.checkers() != 0,
             "Evasions should only be generated when in check"
         );
-        // SAFETY: `new_main` sets main_history; first_stage Evasion only exists on that path (`new_probcut` sets None and never
-        // reaches it), and the table outlives the picker per the constructor contract.
-        let main_history = unsafe { self.main_history.unwrap_unchecked().as_ref() };
-        // SAFETY: same as above for continuation_history: always Some on the `new_main` path.
-        let cont_history = unsafe { self.continuation_history.unwrap_unchecked() };
-        // Hoist the main-history row and the first continuation-history table out of the loop.
-        // SAFETY: `us` is 0 or 1.
-        let main_hist = unsafe { main_history.get_unchecked(us as usize) };
+        let main_hist = &ctx.main_history[us as usize];
         debug_assert!(
-            !cont_history.is_empty(),
+            !ctx.continuation_history.is_empty(),
             "Evasion scoring requires at least one continuation history entry"
         );
         // SAFETY: cont_history has at least 1 element (qsearch passes exactly 1, the main search 6).
-        let ch0 = unsafe { *cont_history.get_unchecked(0) };
+        let ch0 = unsafe { *ctx.continuation_history.get_unchecked(0) };
 
         for &m in ml.as_slice() {
             let to = m.to_sq();
@@ -1020,19 +910,11 @@ impl<'a> MovePicker<'a> {
                 // and a non-capturing queen promotion's destination square is empty, so
                 // both score PieceValue[NO_PIECE] == 0 + (1 << 28) and therefore sort
                 // last among capture-stage evasions.
-                // SAFETY: All indices are bounded by their type constraints
-                unsafe { *PIECE_VALUE.get_unchecked(captured as usize) + (1 << 28) }
+                PIECE_VALUE[captured as usize] + (1 << 28)
             } else {
                 // Per fb41f295: removed low ply history for evasions
                 // Per 7b7a9485: use m.raw() instead of from_to(m)
-                // SAFETY: m.raw() is a u16, within the UINT_16_HISTORY_SIZE row; pc < 16, to < 64.
-                unsafe {
-                    (**main_hist.get_unchecked(m.raw() as usize)) as i32
-                        + ch0
-                            .get_unchecked(pc as usize)
-                            .get_unchecked(to as usize)
-                            .get() as i32
-                }
+                (*main_hist[m.raw() as usize]) as i32 + ch0[pc as usize][to as usize].get() as i32
             };
 
             // SAFETY: indices are bounded by the legal move count, below MOVE_LIST_CAPACITY
@@ -1058,6 +940,20 @@ impl<'a> MovePicker<'a> {
         debug_assert!(end <= MOVE_LIST_CAPACITY, "End index out of bounds");
 
         if end - begin <= 1 {
+            return;
+        }
+
+        // With two moves only the second can displace the first. Keep ties stable.
+        if end - begin == 2 {
+            // SAFETY: `begin` and `begin + 1` are initialized ExtMoves (`end - begin == 2`).
+            unsafe {
+                let m0 = self.get_move(begin);
+                let m1 = self.get_move(begin + 1);
+                if m1.value >= limit && m0.value < m1.value {
+                    self.set_move(begin, m1);
+                    self.set_move(begin + 1, m0);
+                }
+            }
             return;
         }
 
@@ -1128,21 +1024,36 @@ impl<'a> MovePicker<'a> {
         {
             let mut sorter = ranking_move_sorter::MoveSorter::new();
             let mut count = 0;
-            while p < end && count < ranking_move_sorter::MoveSorter::MAX_ELEMENTS {
-                // SAFETY: indices begin..end have been initialized by scoring functions and are
-                // below MOVE_LIST_CAPACITY, and begin + count <= p.
-                unsafe {
-                    let em = self.get_move(p);
-                    let keep = em.value >= limit;
-
-                    sorter.values[count] = em.value;
-                    sorter.moves[count].write(em);
-
-                    let src = if keep { begin + count } else { p };
-                    self.set_move(p, self.get_move(src));
-                    count += keep as usize;
+            // Captures and evasions all qualify, so there is no partition to maintain.
+            if limit == i32::MIN {
+                count = (end - begin).min(ranking_move_sorter::MoveSorter::MAX_ELEMENTS);
+                for i in 0..count {
+                    // SAFETY: indices begin..begin+count are within begin..end <= MOVE_LIST_CAPACITY
+                    // and initialized by scoring functions.
+                    unsafe {
+                        let em = self.get_move(begin + i);
+                        sorter.values[i] = em.value;
+                        sorter.moves[i].write(em);
+                    }
                 }
-                p += 1;
+                p = begin + count;
+            } else {
+                while p < end && count < ranking_move_sorter::MoveSorter::MAX_ELEMENTS {
+                    // SAFETY: indices begin..end have been initialized by scoring functions and are
+                    // below MOVE_LIST_CAPACITY, and begin + count <= p.
+                    unsafe {
+                        let em = self.get_move(p);
+                        let keep = em.value >= limit;
+
+                        sorter.values[count] = em.value;
+                        sorter.moves[count].write(em);
+
+                        let src = if keep { begin + count } else { p };
+                        self.set_move(p, self.get_move(src));
+                        count += keep as usize;
+                    }
+                    p += 1;
+                }
             }
             // SAFETY: the first `count` sorter moves were written above, and begin + count <= end
             // slots follow `begin`.
@@ -1200,7 +1111,7 @@ impl<'a> MovePicker<'a> {
         Move::none()
     }
 
-    /// Get the next move from the move picker
+    /// Get the next move from the move picker (main search / qsearch).
     /// Exact match to C++ implementation at movepick.cpp
     /// NOT inlined to match C++ (next_move is a separate function in C++ binary)
     ///
@@ -1208,7 +1119,7 @@ impl<'a> MovePicker<'a> {
     /// new legal move on every call until there are no more moves left,
     /// picking the move with the highest score from a list of generated moves.
     #[inline(never)]
-    pub fn next_move(&mut self) -> Move {
+    pub fn next_move(&mut self, ctx: &MovePickerContext<'_>) -> Move {
         const GOOD_QUIET_THRESHOLD: i32 = -14000; // C++ `goodQuietThreshold`
 
         loop {
@@ -1223,9 +1134,9 @@ impl<'a> MovePicker<'a> {
                     self.end_bad_moves = 0;
 
                     self.end_cur = if self.first_stage == Stage::Evasion {
-                        self.generate_and_score_evasions()
+                        self.generate_and_score_evasions(ctx)
                     } else {
-                        self.generate_and_score_captures()
+                        self.generate_and_score_captures(ctx.pos, ctx.capture_history)
                     };
 
                     self.partial_insertion_sort(self.cur, self.end_cur, i32::MIN);
@@ -1234,10 +1145,8 @@ impl<'a> MovePicker<'a> {
                 }
 
                 Stage::GoodCapture => {
+                    let pos = ctx.pos;
                     let m = self.select(|mp, cur_move| {
-                        // SAFETY: pos is guaranteed to be valid by the caller
-                        let pos = unsafe { mp.pos.as_ref() };
-
                         if pos.see_ge(cur_move.mv, -cur_move.value / 18) {
                             true
                         } else {
@@ -1258,7 +1167,7 @@ impl<'a> MovePicker<'a> {
                     if !self.skip_quiets {
                         // initialize quiet moves
                         self.cur = self.end_bad_moves;
-                        self.end_cur = self.generate_and_score_quiets();
+                        self.end_cur = self.generate_and_score_quiets(ctx);
 
                         self.partial_insertion_sort(self.cur, self.end_cur, -3560 * self.depth);
 
@@ -1302,12 +1211,40 @@ impl<'a> MovePicker<'a> {
                 }
 
                 Stage::Probcut => {
-                    return self.select(|mp, cur_move| {
-                        // SAFETY: pos is guaranteed to be valid by the caller
-                        let pos = unsafe { mp.pos.as_ref() };
-                        pos.see_ge(cur_move.mv, mp.threshold)
-                    });
+                    let pos = ctx.pos;
+                    return self.select(|mp, cur_move| pos.see_ge(cur_move.mv, mp.threshold));
                 }
+            }
+        }
+    }
+
+    /// Get the next move from a ProbCut move picker (captures with SEE >= threshold).
+    #[inline(never)]
+    pub fn next_move_probcut(
+        &mut self,
+        pos: &Position,
+        capture_history: &CapturePieceToHistory,
+    ) -> Move {
+        loop {
+            match self.stage {
+                Stage::TT => {
+                    self.stage = Stage::InitFirstStage;
+                    return self.tt_move;
+                }
+
+                Stage::InitFirstStage => {
+                    self.cur = 0;
+                    self.end_bad_moves = 0;
+                    self.end_cur = self.generate_and_score_captures(pos, capture_history);
+                    self.partial_insertion_sort(self.cur, self.end_cur, i32::MIN);
+                    self.stage = self.first_stage;
+                }
+
+                Stage::Probcut => {
+                    return self.select(|mp, cur_move| pos.see_ge(cur_move.mv, mp.threshold));
+                }
+
+                _ => unreachable!("next_move_probcut called on non-ProbCut MovePicker"),
             }
         }
     }
@@ -1400,26 +1337,21 @@ mod tests {
             create_empty_histories();
         let cont_refs: Vec<&PieceToHistory> = cont_history.iter().map(|h| h.as_ref()).collect();
 
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_refs,
+            pawn_history: pawn_history.as_ref(),
         };
+        let mut mp = MovePicker::new_main(&pos, Move::none(), 5, 0);
 
         // Should generate moves
         let mut count = 0;
         let mut moves_seen = HashSet::new();
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1442,20 +1374,12 @@ mod tests {
 
         let capture_history = new_capture_piece_to_history();
 
-        // SAFETY: `pos` and `capture_history` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_probcut(
-                &pos as *const _,
-                Move::none(),
-                0,
-                capture_history.as_ref() as *const _,
-            )
-        };
+        let mut mp = MovePicker::new_probcut(&pos, Move::none(), 0);
 
         // Should only generate captures that pass SEE threshold
         let mut count = 0;
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move_probcut(&pos, capture_history.as_ref());
             if m == Move::none() {
                 break;
             }
@@ -1494,10 +1418,7 @@ mod tests {
         }
 
         let pos = Position::default();
-        let capture_history = new_capture_piece_to_history();
-        // SAFETY: the position and history outlive the picker.
-        let mut picker =
-            unsafe { MovePicker::new_probcut(&pos, Move::none(), 0, capture_history.as_ref()) };
+        let mut picker = MovePicker::new_probcut(&pos, Move::none(), 0);
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut rand = move |bound: u64| {
             seed ^= seed << 13;
@@ -1537,10 +1458,7 @@ mod tests {
     #[test]
     fn partial_sort_rejects_the_first_move_below_the_limit() {
         let pos = Position::default();
-        let capture_history = new_capture_piece_to_history();
-        // SAFETY: the position and history outlive the picker.
-        let mut picker =
-            unsafe { MovePicker::new_probcut(&pos, Move::none(), 0, capture_history.as_ref()) };
+        let mut picker = MovePicker::new_probcut(&pos, Move::none(), 0);
         // More than 16 qualifying moves exercises the scalar tail in AVX-512 builds.
         let values = [
             -4, 3, 7, 1, 2, 5, 6, 3, 2, 1, 5, -3, 3, 3, 2, 5, 6, 0, 9, -2, 4,
@@ -1577,25 +1495,20 @@ mod tests {
             create_empty_histories();
         let cont_refs: Vec<&PieceToHistory> = cont_history.iter().map(|h| h.as_ref()).collect();
 
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_refs,
+            pawn_history: pawn_history.as_ref(),
         };
+        let mut mp = MovePicker::new_main(&pos, Move::none(), 5, 0);
 
         // Should only generate evasions
         let mut count = 0;
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1622,20 +1535,15 @@ mod tests {
             create_empty_histories();
         let cont_refs: Vec<&PieceToHistory> = cont_history.iter().map(|h| h.as_ref()).collect();
 
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                10,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_refs,
+            pawn_history: pawn_history.as_ref(),
         };
+        let mut mp = MovePicker::new_main(&pos, Move::none(), 10, 0);
 
         let mut captures = Vec::new();
         let mut quiets = Vec::new();
@@ -1643,7 +1551,7 @@ mod tests {
         let mut bad_quiets_started = false;
 
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1681,25 +1589,21 @@ mod tests {
             create_empty_histories();
         let cont_refs: Vec<&PieceToHistory> = cont_history.iter().map(|h| h.as_ref()).collect();
 
-        // Generate moves twice with same parameters
-        let mut moves1 = Vec::new();
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp1 = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_refs,
+            pawn_history: pawn_history.as_ref(),
         };
 
+        // Generate moves twice with same parameters
+        let mut moves1 = Vec::new();
+        let mut mp1 = MovePicker::new_main(&pos, Move::none(), 5, 0);
+
         loop {
-            let m = mp1.next_move();
+            let m = mp1.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1707,23 +1611,10 @@ mod tests {
         }
 
         let mut moves2 = Vec::new();
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp2 = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
-        };
+        let mut mp2 = MovePicker::new_main(&pos, Move::none(), 5, 0);
 
         loop {
-            let m = mp2.next_move();
+            let m = mp2.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1754,26 +1645,21 @@ mod tests {
             create_empty_histories();
         let cont_refs: Vec<&PieceToHistory> = cont_history.iter().map(|h| h.as_ref()).collect();
 
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_refs,
+            pawn_history: pawn_history.as_ref(),
         };
+        let mut mp = MovePicker::new_main(&pos, Move::none(), 5, 0);
 
         mp.skip_quiet_moves();
 
         // Should only generate captures when quiets are skipped
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1795,28 +1681,23 @@ mod tests {
         // Use e2e4 as TT move
         let tt_move = Move::from_to(Square::SQ_E2, Square::SQ_E4);
 
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                tt_move,
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_refs,
+            pawn_history: pawn_history.as_ref(),
         };
+        let mut mp = MovePicker::new_main(&pos, tt_move, 5, 0);
 
         // First move should be TT move
-        let first = mp.next_move();
+        let first = mp.next_move(&ctx);
         assert_eq!(first, tt_move, "TT move should be returned first");
 
         // TT move should not appear again
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1833,18 +1714,10 @@ mod tests {
         let capture_history = new_capture_piece_to_history();
 
         // Test with high threshold - should only get very good captures
-        // SAFETY: `pos` and `capture_history` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_probcut(
-                &pos as *const _,
-                Move::none(),
-                300, // High threshold
-                capture_history.as_ref() as *const _,
-            )
-        };
+        let mut mp = MovePicker::new_probcut(&pos, Move::none(), 300);
 
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move_probcut(&pos, capture_history.as_ref());
             if m == Move::none() {
                 break;
             }
@@ -1877,25 +1750,20 @@ mod tests {
         let cont_history: Vec<&PieceToHistory> =
             cont_history_storage.iter().map(|h| h.as_ref()).collect();
 
-        // SAFETY: `pos`, the history tables and `cont_history` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_history,
-                pawn_entry.as_ref() as *const _,
-                0,
-            )
+        let ctx = MovePickerContext {
+            pos: &pos,
+            main_history: main_history.as_ref(),
+            low_ply_history: low_ply_history.as_ref(),
+            capture_history: capture_history.as_ref(),
+            continuation_history: &cont_history,
+            pawn_history: pawn_entry.as_ref(),
         };
+        let mut mp = MovePicker::new_main(&pos, Move::none(), 5, 0);
 
         // Should still work with empty continuation history
         let mut count = 0;
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move(&ctx);
             if m == Move::none() {
                 break;
             }
@@ -1917,21 +1785,11 @@ mod tests {
 
         assert!(pos.checkers() != 0, "Position should have king in check");
 
-        let capture_history = new_capture_piece_to_history();
-
         // Use a king move instead of Move::none() to avoid Move validation issues
         let king_move = Move::from_to(Square::SQ_E1, Square::SQ_D1);
 
         // This should panic because king is in check
-        // SAFETY: `pos` and `capture_history` are locals that outlive the call (which panics before building a picker).
-        let _mp = unsafe {
-            MovePicker::new_probcut(
-                &pos as *const _,
-                king_move,
-                0,
-                capture_history.as_ref() as *const _,
-            )
-        };
+        let _mp = MovePicker::new_probcut(&pos, king_move, 0);
     }
 
     #[test]
@@ -1945,20 +1803,12 @@ mod tests {
         let capture_history = new_capture_piece_to_history();
 
         // This should work fine
-        // SAFETY: `pos` and `capture_history` are locals that outlive the picker.
-        let mut mp = unsafe {
-            MovePicker::new_probcut(
-                &pos as *const _,
-                Move::none(),
-                0,
-                capture_history.as_ref() as *const _,
-            )
-        };
+        let mut mp = MovePicker::new_probcut(&pos, Move::none(), 0);
 
         // Verify it generates captures
         let mut count = 0;
         loop {
-            let m = mp.next_move();
+            let m = mp.next_move_probcut(&pos, capture_history.as_ref());
             if m == Move::none() {
                 break;
             }
@@ -1976,41 +1826,11 @@ mod tests {
         // Test various debug assertion conditions
         let pos = setup_position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
 
-        let (main_history, low_ply_history, capture_history, pawn_history, cont_history) =
-            create_empty_histories();
-        let cont_refs: Vec<&PieceToHistory> = cont_history.iter().map(|h| h.as_ref()).collect();
-
         // Test with valid parameters
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let _mp = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                Move::none(),
-                5,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                10, // Valid ply
-            )
-        };
+        let _mp = MovePicker::new_main(&pos, Move::none(), 5, 10);
 
         // Test with valid TT move
         let tt_move = Move::from_to(Square::SQ_E2, Square::SQ_E4);
-        // SAFETY: `pos`, the history tables and `cont_refs` are locals that outlive the picker.
-        let _mp2 = unsafe {
-            MovePicker::new_main(
-                &pos as *const _,
-                tt_move,
-                10,
-                main_history.as_ref() as *const _,
-                low_ply_history.as_ref() as *const _,
-                capture_history.as_ref() as *const _,
-                &cont_refs,
-                pawn_history.as_ref() as *const _,
-                5,
-            )
-        };
+        let _mp2 = MovePicker::new_main(&pos, tt_move, 10, 5);
     }
 }

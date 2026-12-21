@@ -1,6 +1,6 @@
 [package]
 name = "stockcrab"
-version = "0.3.0+sf.dev-20261219-a7af0dc9"
+version = "0.3.0+sf.dev-20261220-10aa82cd"
 edition = "2024"
 # 1.89 stabilised the AVX-512 intrinsics that the x86-64 NNUE kernels use; 1.98
 # stabilised the AArch64 `neon-dotprod` intrinsics (`vdotq_s32`), so one MSRV

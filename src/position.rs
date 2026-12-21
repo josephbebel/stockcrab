@@ -1320,25 +1320,15 @@ impl Position {
             + self.count_of(Color::Black, PieceType::NoPieceType)) as usize
     }
 
-    /// Unchecked access to piece_count.
-    ///
-    /// # Safety
-    ///
-    /// `pc` must be a valid piece index (0-15).
+    /// Piece count lookup (`Piece` is always in `0..PIECE_NB`).
     #[inline(always)]
-    pub unsafe fn piece_count_unchecked(&self, pc: Piece) -> i32 {
-        debug_assert!((pc as usize) < PIECE_NB);
+    pub fn piece_count_of(&self, pc: Piece) -> i32 {
         self.piece_count[pc as usize]
     }
 
-    /// Unchecked access to castling_rights_mask.
-    ///
-    /// # Safety
-    ///
-    /// `sq` must be a valid square (0-63).
+    /// Castling rights mask lookup (`Square` is always in `0..SQUARE_NB`).
     #[inline(always)]
-    pub unsafe fn castling_rights_mask_unchecked(&self, sq: Square) -> i32 {
-        debug_assert!((sq as usize) < SQUARE_NB);
+    pub fn castling_rights_mask_of(&self, sq: Square) -> i32 {
         self.castling_rights_mask[sq as usize]
     }
 
@@ -2067,61 +2057,53 @@ impl Position {
                 self.do_castling::<true>(us, from, &mut to, Some(&mut *dts), Some(&mut *dp));
 
             // Update Zobrist and non-pawn key for rook move
-            // SAFETY: `rfrom`/`rto` are board squares and `captured` is our rook (< PIECE_NB) for the zobrist lookups,
-            // and us is Color (0 or 1) in bounds of the 2-element `non_pawn_key`.
-            unsafe {
-                let rook_keys = z.psq_unchecked(captured as usize, rfrom as usize)
-                    ^ z.psq_unchecked(captured as usize, rto as usize);
-                k ^= rook_keys;
-                *st.non_pawn_key.get_unchecked_mut(us as usize) ^= rook_keys;
-            }
+            let rook_keys = z.psq(captured, rfrom) ^ z.psq(captured, rto);
+            k ^= rook_keys;
+            st.non_pawn_key[us as usize] ^= rook_keys;
             captured = Piece::NoPiece;
         } else if captured != Piece::NoPiece {
             // Capture (handle EP later)
             let mut capsq = to;
 
-            // SAFETY: `capsq` is a board square and `captured` a real piece (< PIECE_NB) for the zobrist lookups and
-            // `piece_value_unchecked`; them is Color (0 or 1) for the 2-element arrays.
-            unsafe {
-                // If the captured piece is a pawn, update pawn hash key, otherwise
-                // update non-pawn material.
-                if type_of(captured) == PieceType::Pawn {
-                    if m.move_type() == MoveType::EnPassant {
-                        capsq = to - pawn_push(us);
-                        debug_assert!(pc == make_piece(us, PieceType::Pawn));
-                        debug_assert!(Some(to) == st.ep_square);
-                        debug_assert!(self.piece_on(to) == Piece::NoPiece);
-                        debug_assert!(self.piece_on(capsq) == make_piece(them, PieceType::Pawn));
-                        // Only the en passant victim is removed here; ordinary captures
-                        // are folded into the `swap_piece` below, exactly as C++ does
-                        // (position.cpp vs position.cpp).
-                        self.remove_piece_dts(capsq, dts);
-                    }
-                    st.pawn_key ^= z.psq_unchecked(captured as usize, capsq as usize);
-                } else {
-                    *st.non_pawn_material.get_unchecked_mut(them as usize) -=
-                        piece_value_unchecked(captured);
-                    *st.non_pawn_key.get_unchecked_mut(them as usize) ^=
-                        z.psq_unchecked(captured as usize, capsq as usize);
-                    if type_of(captured) as u8 <= PieceType::Bishop as u8 {
-                        st.minor_piece_key ^= z.psq_unchecked(captured as usize, capsq as usize);
-                    }
+            // If the captured piece is a pawn, update pawn hash key, otherwise
+            // update non-pawn material.
+            if type_of(captured) == PieceType::Pawn {
+                if m.move_type() == MoveType::EnPassant {
+                    capsq = to - pawn_push(us);
+                    debug_assert!(pc == make_piece(us, PieceType::Pawn));
+                    debug_assert!(Some(to) == st.ep_square);
+                    debug_assert!(self.piece_on(to) == Piece::NoPiece);
+                    debug_assert!(self.piece_on(capsq) == make_piece(them, PieceType::Pawn));
+                    // Only the en passant victim is removed here; ordinary captures
+                    // are folded into the `swap_piece` below, exactly as C++ does
+                    // (position.cpp vs position.cpp).
+                    self.remove_piece_dts(capsq, dts);
                 }
-
-                dp.remove_pc = captured;
-                dp.remove_sq = Some(capsq);
-
-                k ^= z.psq_unchecked(captured as usize, capsq as usize);
-                // Material key update for removal. C++ (position.cpp) uses
-                // `8 + pieceCount[captured] - (type != EN_PASSANT)`: for an
-                // en passant capture the victim has already been removed above,
-                // for any other capture it is still on the board.
-                st.material_key ^= z.material_unchecked(
-                    captured as usize,
-                    self.piece_count_unchecked(captured) as usize
-                        - (m.move_type() != MoveType::EnPassant) as usize,
-                );
+                st.pawn_key ^= z.psq(captured, capsq);
+            } else {
+                st.non_pawn_material[them as usize] -= piece_value(captured);
+                st.non_pawn_key[them as usize] ^= z.psq(captured, capsq);
+                if type_of(captured) as u8 <= PieceType::Bishop as u8 {
+                    st.minor_piece_key ^= z.psq(captured, capsq);
+                }
             }
+
+            dp.remove_pc = captured;
+            dp.remove_sq = Some(capsq);
+
+            k ^= z.psq(captured, capsq);
+            // Material key update for removal. C++ (position.cpp) uses
+            // `8 + pieceCount[captured] - (type != EN_PASSANT)`: for an
+            // en passant capture the victim has already been removed above,
+            // for any other capture it is still on the board.
+            // SAFETY: `captured` is a real piece (< PIECE_NB) and its piece count is at most 10 (< SQUARE_NB - 8).
+            st.material_key ^= unsafe {
+                z.material_unchecked(
+                    captured as usize,
+                    self.piece_count_of(captured) as usize
+                        - (m.move_type() != MoveType::EnPassant) as usize,
+                )
+            };
 
             // Reset rule 50 counter
             st.rule50 = 0;
@@ -2131,30 +2113,21 @@ impl Position {
         }
 
         // Update hash key
-        // SAFETY: `from`/`to` are squares and `pc` the moved piece (< PIECE_NB) for the zobrist lookups.
-        let move_key = unsafe {
-            z.psq_unchecked(pc as usize, from as usize) ^ z.psq_unchecked(pc as usize, to as usize)
-        };
+        let move_key = z.psq(pc, from) ^ z.psq(pc, to);
         k ^= move_key;
 
         // Reset en passant square
         if let Some(ep) = st.ep_square {
-            // SAFETY: `file_of` is a File (< FILE_NB).
-            k ^= unsafe { z.enpassant_unchecked(file_of(ep) as usize) };
+            k ^= z.enpassant(file_of(ep));
             st.ep_square = None;
         }
 
         // Update castling rights.
-        // SAFETY: `from`/`to` are Squares (< 64), the length of `castling_rights_mask`; the rights are a 4-bit
-        // set, in bounds of the 16-entry `castling` table.
-        unsafe {
-            k ^= z.castling_unchecked(st.castling_rights.bits() as usize);
-            st.castling_rights &= CastlingRights::from_bits_retain(
-                !((self.castling_rights_mask_unchecked(from)
-                    | self.castling_rights_mask_unchecked(to)) as u8),
-            );
-            k ^= z.castling_unchecked(st.castling_rights.bits() as usize);
-        }
+        k ^= z.castling(st.castling_rights);
+        st.castling_rights &= CastlingRights::from_bits_retain(
+            !((self.castling_rights_mask_of(from) | self.castling_rights_mask_of(to)) as u8),
+        );
+        k ^= z.castling(st.castling_rights);
 
         // If the moving piece is a pawn do some special extra work
         if type_of(pc) == PieceType::Pawn {
@@ -2168,10 +2141,8 @@ impl Position {
 
                 if pawns != 0 {
                     let ksq = self.square_of(them, PieceType::King);
-                    // SAFETY: `prev_st` is the previous slot of the ring, and them is
-                    // Color (0 or 1) for the 2-element array.
-                    let not_blockers =
-                        unsafe { !*(*prev_st).blockers_for_king.get_unchecked(them as usize) };
+                    // SAFETY: `prev_st` is the previous slot of the ring.
+                    let not_blockers = unsafe { !(*prev_st).blockers_for_king[them as usize] };
                     let no_discovery = (bitboard::square_bb_pub(from) & not_blockers) != 0
                         || file_of(from) == file_of(ksq);
 
@@ -2182,8 +2153,7 @@ impl Position {
                         && (pawns & (not_blockers | bitboard::line_bb_pub(ep_square, ksq))) != 0
                     {
                         st.ep_square = Some(ep_square);
-                        // SAFETY: `file_of` is a File (< FILE_NB).
-                        k ^= unsafe { z.enpassant_unchecked(file_of(ep_square) as usize) };
+                        k ^= z.enpassant(file_of(ep_square));
                     }
                 }
             } else if m.move_type() == MoveType::Promotion {
@@ -2196,28 +2166,22 @@ impl Position {
 
                 // Update hash keys
                 // Zobrist::psq[pc][to] is zero, so we don't need to clear it
-                // SAFETY: `to` is a square, `pc` and `promotion` are real pieces (< PIECE_NB) for the zobrist lookups, piece_count and
-                // `piece_value_unchecked`; us is Color (0 or 1) for the 2-element arrays.
-                unsafe {
-                    k ^= z.psq_unchecked(promotion as usize, to as usize);
-                    st.material_key ^= z.material_unchecked(
+                k ^= z.psq(promotion, to);
+                // SAFETY: `promotion` and `pc` are real pieces (< PIECE_NB) with counts <= 10 (< SQUARE_NB - 8).
+                st.material_key ^= unsafe {
+                    z.material_unchecked(
                         promotion as usize,
-                        self.piece_count_unchecked(promotion) as usize,
-                    ) ^ z.material_unchecked(
-                        pc as usize,
-                        self.piece_count_unchecked(pc) as usize - 1,
-                    );
-                    *st.non_pawn_key.get_unchecked_mut(us as usize) ^=
-                        z.psq_unchecked(promotion as usize, to as usize);
+                        self.piece_count_of(promotion) as usize,
+                    ) ^ z.material_unchecked(pc as usize, self.piece_count_of(pc) as usize - 1)
+                };
+                st.non_pawn_key[us as usize] ^= z.psq(promotion, to);
 
-                    if pt as u8 <= PieceType::Bishop as u8 {
-                        st.minor_piece_key ^= z.psq_unchecked(promotion as usize, to as usize);
-                    }
-
-                    // Update material
-                    *st.non_pawn_material.get_unchecked_mut(us as usize) +=
-                        piece_value_unchecked(promotion);
+                if pt as u8 <= PieceType::Bishop as u8 {
+                    st.minor_piece_key ^= z.psq(promotion, to);
                 }
+
+                // Update material
+                st.non_pawn_material[us as usize] += piece_value(promotion);
             }
 
             // Update pawn hash key
@@ -2227,10 +2191,7 @@ impl Position {
             st.rule50 = 0;
             st.rep_window = 0;
         } else {
-            // SAFETY: us is Color (0 or 1), non_pawn_key has 2 elements
-            unsafe {
-                *st.non_pawn_key.get_unchecked_mut(us as usize) ^= move_key;
-            }
+            st.non_pawn_key[us as usize] ^= move_key;
 
             if type_of(pc) as u8 <= PieceType::Bishop as u8 {
                 st.minor_piece_key ^= move_key;
@@ -2412,7 +2373,7 @@ impl Position {
 
             // Remove EP from key if present and clear it
             if let Some(ep) = self.st().ep_square {
-                self.st_mut().key ^= z.enpassant_unchecked(file_of(ep) as usize);
+                self.st_mut().key ^= z.enpassant(file_of(ep));
                 self.st_mut().ep_square = None;
             }
             // Toggle side in key
@@ -2463,13 +2424,11 @@ impl Position {
         // See: https://github.com/official-stockfish/Stockfish/pull/6342
         debug_assert!(self.piece_on(from) != Piece::NoPiece);
 
-        // SAFETY: `piece_on(to)` is a Piece, so < PIECE_NB as `piece_value_unchecked` requires.
-        let mut swap = unsafe { piece_value_unchecked(self.piece_on(to)) } - threshold;
+        let mut swap = piece_value(self.piece_on(to)) - threshold;
         if swap < 0 {
             return false;
         }
-        // SAFETY: `piece_on(from)` is a Piece, so < PIECE_NB as `piece_value_unchecked` requires.
-        swap = unsafe { piece_value_unchecked(self.piece_on(from)) } - swap;
+        swap = piece_value(self.piece_on(from)) - swap;
         if swap <= 0 {
             return true;
         }
@@ -2591,12 +2550,7 @@ impl Position {
         let z = zobrist();
         let mut k = { self.st().key ^ ZOBRIST_SIDE };
 
-        // SAFETY: `captured` and `pc` are pieces (< PIECE_NB) and `to`/`from` squares (< SQUARE_NB).
-        unsafe {
-            k ^= z.psq_unchecked(captured as usize, to as usize)
-                ^ z.psq_unchecked(pc as usize, to as usize)
-                ^ z.psq_unchecked(pc as usize, from as usize);
-        }
+        k ^= z.psq(captured, to) ^ z.psq(pc, to) ^ z.psq(pc, from);
 
         if captured != Piece::NoPiece || type_of(pc) == PieceType::Pawn {
             return k;
@@ -3639,21 +3593,25 @@ impl Position {
     /// the enemy king always attacks some square).
     fn compute_threats(&self) {
         // X-ray through our king so its destinations can be tested without recomputing attacks.
-        let occupied = self.pieces()
-            ^ bitboard::square_bb_pub(self.square_of(self.side_to_move, PieceType::King));
+        let occupied =
+            self.pieces() ^ self.pieces_c_pt::<{ PieceType::King as u8 }>(self.side_to_move);
         let them = !self.side_to_move;
+
+        let pawns = self.xattacks_by(PieceType::Pawn, them, occupied);
+        let knights = self.xattacks_by(PieceType::Knight, them, occupied);
+        let bishops = self.xattacks_by(PieceType::Bishop, them, occupied);
+        let rooks = self.xattacks_by(PieceType::Rook, them, occupied);
+        let queens = self.xattacks_by(PieceType::Queen, them, occupied);
+        let king = bitboard::attacks_bb(PieceType::King, self.square_of(them, PieceType::King), 0);
+
         let mut threats = [0; PIECE_TYPE_NB];
-        for pt in [
-            PieceType::Pawn,
-            PieceType::Knight,
-            PieceType::Bishop,
-            PieceType::Rook,
-            PieceType::Queen,
-            PieceType::King,
-        ] {
-            threats[pt as usize] = self.xattacks_by(pt, them, occupied);
-            threats[ALL_PIECES as usize] |= threats[pt as usize];
-        }
+        threats[PieceType::Pawn as usize] = pawns;
+        threats[PieceType::Knight as usize] = knights;
+        threats[PieceType::Bishop as usize] = bishops;
+        threats[PieceType::Rook as usize] = rooks;
+        threats[PieceType::Queen as usize] = queens;
+        threats[PieceType::King as usize] = king;
+        threats[ALL_PIECES as usize] = pawns | knights | bishops | rooks | queens | king;
         // Like the C++ `const` method, this only caches data derived from the position.
         self.st().threats.set(threats);
     }

@@ -20,15 +20,12 @@
 //! support for loading embedded and external network files, evaluation,
 //! and network management.
 
-use core::alloc::Layout;
-use core::ptr;
-use std::alloc::{alloc_zeroed, dealloc};
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::bitboard::{FILE_A_BB, FILE_B_BB, FILE_C_BB, FILE_D_BB, popcount};
+use crate::bitboard::{FILE_A_BB, FILE_B_BB, FILE_C_BB, FILE_D_BB};
 use crate::position::Position;
 use crate::shm::{AllocationStatus, SystemWideSharedConstant};
 use crate::types::{Bitboard, Color, PieceType, Value};
@@ -41,7 +38,9 @@ use crate::types::{Bitboard, Color, PieceType, Value};
 use super::layers::NnzInfo;
 use super::nnue_accumulator::{AccumulatorCaches, AccumulatorStack};
 use super::nnue_architecture::{L1, LAYER_STACKS, NetworkArchitecture, RAW_LAYER_STACKS};
-use super::nnue_common::{CACHE_LINE_SIZE, TransformedFeatureType};
+#[cfg(unix)]
+use super::nnue_common::CACHE_LINE_SIZE;
+use super::nnue_common::TransformedFeatureType;
 use super::nnue_feature_transformer::FeatureTransformer;
 use super::nnue_misc::{EvalFile, NnueEvalTrace};
 
@@ -95,166 +94,6 @@ pub(super) fn read_little_endian_i8<R: Read>(reader: &mut R, out: &mut [i8]) -> 
     reader.read_exact(bytemuck::cast_slice_mut(out))
 }
 
-/// Owning pointer to one heap-allocated `T` (upstream's `LargePagePtr`; large pages are not
-/// requested here, the shared weights live in shm instead).
-pub struct LargePagePtr<T> {
-    ptr: *mut T,
-    layout: Layout,
-}
-
-impl<T> LargePagePtr<T> {
-    /// Create a new large page allocated object
-    pub fn new(value: T) -> Self {
-        let layout = Layout::new::<T>();
-        let ptr = if layout.size() == 0 {
-            // Zero-sized `T`: nothing to allocate (`alloc_zeroed` forbids zero-size layouts).
-            let ptr = core::ptr::NonNull::<T>::dangling().as_ptr();
-            // SAFETY: writing a ZST through a dangling, aligned pointer is valid.
-            unsafe { ptr::write(ptr, value) };
-            ptr
-        } else {
-            // SAFETY: `layout` has non-zero size (checked above), so `alloc_zeroed` is allowed;
-            // the result is checked for null and then initialized by `ptr::write`, which is valid
-            // for freshly allocated, aligned memory.
-            unsafe {
-                let ptr = alloc_zeroed(layout) as *mut T;
-                if ptr.is_null() {
-                    panic!("Failed to allocate memory for LargePagePtr");
-                }
-                ptr::write(ptr, value);
-                ptr
-            }
-        };
-
-        Self { ptr, layout }
-    }
-}
-
-impl<T> Drop for LargePagePtr<T> {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` holds one initialized `T` (written in `new`) and, when the layout is
-        // non-zero-sized, came from `alloc_zeroed(self.layout)`; zero-sized layouts were never
-        // allocated and are not freed. Drop runs once, so everything is dropped/freed once.
-        unsafe {
-            ptr::drop_in_place(self.ptr);
-            if self.layout.size() != 0 {
-                dealloc(self.ptr as *mut u8, self.layout);
-            }
-        }
-    }
-}
-
-impl<T> core::ops::Deref for LargePagePtr<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `ptr` is non-null, aligned and points to an initialized `T` owned by `self`.
-        unsafe { &*self.ptr }
-    }
-}
-
-impl<T> core::ops::DerefMut for LargePagePtr<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: as in `deref`; `&mut self` guarantees exclusive access.
-        unsafe { &mut *self.ptr }
-    }
-}
-
-/// Aligned pointer for network layers
-pub struct AlignedPtr<T> {
-    ptr: *mut T,
-    layout: Layout,
-    len: usize,
-}
-
-impl<T: Default> AlignedPtr<T> {
-    /// Create a cache-line aligned array of `len` default-constructed elements.
-    ///
-    /// Every element is genuinely constructed with `ptr::write` (not merely
-    /// zeroed memory typed as `T`), so assigning to an element drops a live `T`
-    /// and `Drop` can run the element destructors that free each element's
-    /// weight allocations.
-    pub fn new_array(len: usize) -> Self {
-        let layout = Layout::array::<T>(len)
-            .unwrap()
-            .align_to(CACHE_LINE_SIZE)
-            .unwrap();
-
-        let ptr = if layout.size() == 0 {
-            // `len == 0` or zero-sized `T`: `alloc_zeroed` forbids zero-size layouts, so use a
-            // dangling aligned pointer; ZST elements are still constructed (and later dropped).
-            let ptr = core::ptr::NonNull::<T>::dangling().as_ptr();
-            for i in 0..len {
-                // SAFETY: `T` is zero-sized here (len > 0 implies size 0), so every slot is the
-                // dangling aligned address and writing a ZST there is valid.
-                unsafe { ptr::write(ptr.add(i), T::default()) };
-            }
-            ptr
-        } else {
-            // SAFETY: `layout` has non-zero size (checked above) as `alloc_zeroed` requires; the
-            // result is null-checked, and each of the `len` slots is initialized with
-            // `ptr::write` before `Self` can be observed.
-            unsafe {
-                let ptr = alloc_zeroed(layout) as *mut T;
-                if ptr.is_null() {
-                    panic!("Failed to allocate aligned memory");
-                }
-                for i in 0..len {
-                    ptr::write(ptr.add(i), T::default());
-                }
-                ptr
-            }
-        };
-
-        Self { ptr, layout, len }
-    }
-}
-
-impl<T> Drop for AlignedPtr<T> {
-    fn drop(&mut self) {
-        // SAFETY: all `len` slots were initialized in `new_array` and are dropped once; a non-zero
-        // sized block was allocated with `self.layout` (zero-sized ones were never allocated).
-        unsafe {
-            for i in 0..self.len {
-                ptr::drop_in_place(self.ptr.add(i));
-            }
-            if self.layout.size() != 0 {
-                dealloc(self.ptr as *mut u8, self.layout);
-            }
-        }
-    }
-}
-
-impl<T> core::ops::Index<usize> for AlignedPtr<T> {
-    type Output = T;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        assert!(index < self.len);
-        // SAFETY: `index < len` (asserted above), so the slot is inside the allocation and
-        // initialized.
-        unsafe { &*self.ptr.add(index) }
-    }
-}
-
-impl<T> core::ops::IndexMut<usize> for AlignedPtr<T> {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        assert!(index < self.len);
-        // SAFETY: as in `index`; `&mut self` gives exclusive access.
-        unsafe { &mut *self.ptr.add(index) }
-    }
-}
-
-// SAFETY: LargePagePtr and AlignedPtr uniquely own their allocation (like Box/Vec); sending one
-// sends the owned `T`s, so `T: Send` suffices; mutation requires `&mut self`.
-unsafe impl<T: Send> Send for LargePagePtr<T> {}
-// SAFETY: see the `Send` impl above; `&self` only hands out `&T`, so `T: Sync` suffices.
-unsafe impl<T: Sync> Sync for LargePagePtr<T> {}
-
-// SAFETY: see the LargePagePtr impls above; same ownership model.
-unsafe impl<T: Send> Send for AlignedPtr<T> {}
-// SAFETY: see above; `&self` only hands out `&T`.
-unsafe impl<T: Sync> Sync for AlignedPtr<T> {}
-
 /// Single unified NNUE network.
 ///
 /// One non-generic network: a single `FeatureTransformer` and `stored_layer_stacks` copies of
@@ -262,10 +101,11 @@ unsafe impl<T: Sync> Sync for AlignedPtr<T> {}
 /// one of the stored stacks, as listed in the file's layer-stack table.
 pub struct Network {
     /// Feature transformer (input converter).
-    feature_transformer: Option<LargePagePtr<FeatureTransformer>>,
+    feature_transformer: Option<Box<FeatureTransformer>>,
 
-    /// Evaluation network layers (`stored_layer_stacks` of them).
-    network: Option<AlignedPtr<NetworkArchitecture>>,
+    /// Evaluation network layers (`stored_layer_stacks` of them, cache-line aligned via
+    /// `#[repr(align(64))]` on `NetworkArchitecture`).
+    network: Option<Box<[NetworkArchitecture]>>,
 
     /// For each raw layer-stack configuration, the configuration whose stack it shares.
     layer_stack_fallback: [u16; RAW_LAYER_STACKS],
@@ -296,15 +136,9 @@ impl Clone for Network {
                 Some(region) => FeatureTransformer::from_shared_region(region),
                 None => (**ft).clone(),
             };
-            LargePagePtr::new(copied)
+            Box::new(copied)
         });
-        let network = self.network.as_ref().map(|layers| {
-            let mut copied = AlignedPtr::new_array(self.stored_layer_stacks);
-            for i in 0..self.stored_layer_stacks {
-                copied[i] = layers[i].clone();
-            }
-            copied
-        });
+        let network = self.network.clone();
         Self {
             feature_transformer,
             network,
@@ -331,9 +165,8 @@ impl crate::engine::NumaReplicable for Network {
                 |bytes| ft.write_shared_image(bytes),
             ));
             if region.as_slice().is_some() {
-                replica.feature_transformer = Some(LargePagePtr::new(
-                    FeatureTransformer::from_shared_region(&region),
-                ));
+                replica.feature_transformer =
+                    Some(Box::new(FeatureTransformer::from_shared_region(&region)));
                 replica.shared_weights = Some(region);
             }
         }
@@ -370,7 +203,7 @@ impl Network {
 
     /// Initialize the network structures
     fn initialize(&mut self) {
-        self.feature_transformer = Some(LargePagePtr::new(FeatureTransformer::default()));
+        self.feature_transformer = Some(Box::new(FeatureTransformer::default()));
         self.shared_weights = None;
         // The layer stacks are allocated by `read_layers`, once the layer-stack table has
         // said how many the file stores.
@@ -616,9 +449,7 @@ impl Network {
             return Ok(false);
         }
 
-        self.feature_transformer = Some(LargePagePtr::new(FeatureTransformer::from_shared_region(
-            &region,
-        )));
+        self.feature_transformer = Some(Box::new(FeatureTransformer::from_shared_region(&region)));
         self.shared_weights = Some(region);
 
         file.seek(SeekFrom::Start(layers_start))?;
@@ -668,7 +499,7 @@ impl Network {
         }
 
         let shared_ft = FeatureTransformer::from_shared_region(&region);
-        self.feature_transformer = Some(LargePagePtr::new(shared_ft));
+        self.feature_transformer = Some(Box::new(shared_ft));
         self.shared_weights = Some(region);
     }
 
@@ -793,9 +624,9 @@ impl Network {
 
     /// Read the `stored_layer_stacks` layer stacks that follow the feature transformer.
     fn read_layers<R: Read>(&mut self, reader: &mut R) -> io::Result<()> {
-        let network = self
-            .network
-            .insert(AlignedPtr::new_array(self.stored_layer_stacks));
+        let mut layers = Vec::with_capacity(self.stored_layer_stacks);
+        layers.resize_with(self.stored_layer_stacks, NetworkArchitecture::default);
+        let network = self.network.insert(layers.into_boxed_slice());
         for i in 0..self.stored_layer_stacks {
             if read_little_endian_u32(reader)? != NetworkArchitecture::get_hash_value() {
                 return Err(io::Error::new(
@@ -889,8 +720,8 @@ impl Network {
 
     /// Get the network layers (for benchmarking); there are `layer_stack_count()` of them.
     #[inline]
-    pub fn network_arch(&self) -> Option<&AlignedPtr<NetworkArchitecture>> {
-        self.network.as_ref()
+    pub fn network_arch(&self) -> Option<&[NetworkArchitecture]> {
+        self.network.as_deref()
     }
 
     /// Number of layer stacks the loaded network stores (C++ `storedLayerStacks`).
@@ -912,19 +743,17 @@ impl Network {
         // Pawn layout: 0 if pawns stand on both board halves, 1 if on one half only, 2 if there are no pawns
         const QUEEN_SIDE: Bitboard = FILE_A_BB | FILE_B_BB | FILE_C_BB | FILE_D_BB;
         let pawns = pos.pieces_pt::<{ PieceType::Pawn as u8 }>();
-        let layout = if pawns == 0 {
-            2
-        } else if (pawns & QUEEN_SIDE) != 0 && (pawns & !QUEEN_SIDE) != 0 {
-            0
-        } else {
-            1
-        };
+        let layout =
+            usize::from((pawns & QUEEN_SIDE) == 0) + usize::from((pawns & !QUEEN_SIDE) == 0);
 
-        // Officers are the pieces other than pawns and kings
+        // Drop one officer per side. Any remaining bit means that side has at least two.
         let pawns_and_kings =
             pos.pieces_pt2::<{ PieceType::Pawn as u8 }, { PieceType::King as u8 }>();
-        let officers = |c| popcount(pos.pieces_of_color(c) & !pawns_and_kings);
-        let many = officers(Color::White).max(officers(Color::Black)) >= 2;
+        let extra_officers = |c| {
+            let officers = pos.pieces_of_color(c) & !pawns_and_kings;
+            officers & officers.wrapping_sub(1)
+        };
+        let many = (extra_officers(Color::White) | extra_officers(Color::Black)) != 0;
 
         let raw = ((band * 4 + queens) * 3 + layout) * 2 + usize::from(many);
         debug_assert!(raw < RAW_LAYER_STACKS);
@@ -1285,22 +1114,6 @@ mod tests {
                 .read_layer_stack_table(&mut Cursor::new(&table[..table.len() - 1]))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn test_large_page_ptr() {
-        let value = 42i32;
-        let ptr = LargePagePtr::new(value);
-        assert_eq!(*ptr, 42);
-    }
-
-    #[test]
-    fn test_aligned_ptr() {
-        let mut ptr = AlignedPtr::<i32>::new_array(10);
-        ptr[0] = 100;
-        ptr[9] = 200;
-        assert_eq!(ptr[0], 100);
-        assert_eq!(ptr[9], 200);
     }
 
     #[test]

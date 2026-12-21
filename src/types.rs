@@ -348,16 +348,10 @@ pub const PIECE_VALUE: [Value; PIECE_NB] = [
     VALUE_ZERO,
 ];
 
-/// Unchecked access to PIECE_VALUE.
-///
-/// # Safety
-///
-/// `pc` must be a valid piece (0-15).
+/// Safe piece value lookup (`Piece` is always in `0..PIECE_NB`).
 #[inline(always)]
-pub unsafe fn piece_value_unchecked(pc: Piece) -> Value {
-    debug_assert!((pc as usize) < PIECE_NB);
-    // SAFETY: the caller guarantees pc < PIECE_NB.
-    unsafe { *PIECE_VALUE.get_unchecked(pc as usize) }
+pub const fn piece_value(pc: Piece) -> Value {
+    PIECE_VALUE[pc as usize]
 }
 
 #[inline(always)]

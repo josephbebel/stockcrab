@@ -26,18 +26,10 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// Unchecked access to psq.
-    ///
-    /// # Safety
-    ///
-    /// `piece < PIECE_NB` and `sq < SQUARE_NB` (the callers index with a `Piece` and a
-    /// `Square`, both bounded by construction).
+    /// Safe piece-square Zobrist key (`Piece` < `PIECE_NB`, `Square` < `SQUARE_NB`).
     #[inline(always)]
-    pub unsafe fn psq_unchecked(&self, piece: usize, sq: usize) -> Key {
-        debug_assert!(piece < PIECE_NB);
-        debug_assert!(sq < SQUARE_NB);
-        // SAFETY: bounds are the caller's contract (see above).
-        unsafe { *self.psq.get_unchecked(piece).get_unchecked(sq) }
+    pub const fn psq(&self, piece: Piece, sq: Square) -> Key {
+        self.psq[piece as usize][sq as usize]
     }
 
     /// Unchecked [`material`].
@@ -47,32 +39,22 @@ impl Keys {
     /// `piece < PIECE_NB` and `count < SQUARE_NB - 8` (a piece count, at most 10).
     #[inline(always)]
     pub unsafe fn material_unchecked(&self, piece: usize, count: usize) -> Key {
+        debug_assert!(piece < PIECE_NB);
+        debug_assert!(8 + count < SQUARE_NB);
         // SAFETY: bounds are the caller's contract (see above).
-        unsafe { self.psq_unchecked(piece, 8 + count) }
+        unsafe { *self.psq.get_unchecked(piece).get_unchecked(8 + count) }
     }
 
-    /// Unchecked access to enpassant.
-    ///
-    /// # Safety
-    ///
-    /// `file < FILE_NB`.
+    /// Safe en-passant Zobrist key (`File` < `FILE_NB`).
     #[inline(always)]
-    pub unsafe fn enpassant_unchecked(&self, file: usize) -> Key {
-        debug_assert!(file < FILE_NB);
-        // SAFETY: bound is the caller's contract (see above).
-        unsafe { *self.enpassant.get_unchecked(file) }
+    pub const fn enpassant(&self, file: File) -> Key {
+        self.enpassant[file as usize]
     }
 
-    /// Unchecked access to castling.
-    ///
-    /// # Safety
-    ///
-    /// `rights < CASTLING_RIGHT_NB`.
+    /// Safe castling-rights Zobrist key (`rights.bits()` is 4 bits, `< CASTLING_RIGHT_NB`).
     #[inline(always)]
-    pub unsafe fn castling_unchecked(&self, rights: usize) -> Key {
-        debug_assert!(rights < CASTLING_RIGHT_NB);
-        // SAFETY: bound is the caller's contract (see above).
-        unsafe { *self.castling.get_unchecked(rights) }
+    pub const fn castling(&self, rights: CastlingRights) -> Key {
+        self.castling[(rights.bits() & 0xF) as usize]
     }
 }
 

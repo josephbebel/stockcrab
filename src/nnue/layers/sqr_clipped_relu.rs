@@ -255,11 +255,13 @@ impl<const IN_DIMS: usize, const WEIGHT_SCALE_BITS_LOCAL: usize>
                 squared.as_mut_ptr().add(i * 32) as *mut __m256i,
                 _mm256_packs_epi16(square0, square1),
             );
-            let clipped0 = _mm256_srl_epi16(_mm256_max_epi16(words0, zero), clipped_shift);
-            let clipped1 = _mm256_srl_epi16(_mm256_max_epi16(words1, zero), clipped_shift);
+            // Preserve the sign through the shift and pack so one byte max clips both vectors.
+            let clipped0 = _mm256_sra_epi16(words0, clipped_shift);
+            let clipped1 = _mm256_sra_epi16(words1, clipped_shift);
+            let clipped_packed = _mm256_packs_epi16(clipped0, clipped1);
             _mm256_storeu_si256(
                 clipped.as_mut_ptr().add(i * 32) as *mut __m256i,
-                _mm256_packs_epi16(clipped0, clipped1),
+                _mm256_max_epi8(clipped_packed, zero),
             );
         }
     }

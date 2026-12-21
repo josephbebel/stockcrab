@@ -48,7 +48,7 @@ const _: () = assert!(UINT_16_HISTORY_SIZE.count_ones() == 1);
 
 /// One history counter (C++ `StatsEntry<T, D>`): updates use the history gravity formula,
 /// which keeps the value within `[-D, D]`.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Zeroable)]
 pub struct StatsEntry<T, const D: i32> {
     entry: T,
 }
@@ -541,12 +541,23 @@ pub type CaptureHistoryEntry = StatsEntry<i16, 10692>;
 /// Address of one [`CapturePieceToHistory`] entry. C++ `capture_entry()` returns a reference
 /// which `Stack` keeps across the child search; Rust keeps the indices instead, so that no
 /// pointer into the worker's table outlives other borrows of it.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CaptureIndex {
-    piece: u8,
-    to: u8,
-    attacked: u8,
-    captured: u8,
+    piece: Piece,
+    to: Square,
+    attacked: bool,
+    captured: PieceType,
+}
+
+impl Default for CaptureIndex {
+    fn default() -> Self {
+        Self {
+            piece: Piece::NoPiece,
+            to: Square::SQ_A1,
+            attacked: false,
+            captured: PieceType::NoPieceType,
+        }
+    }
 }
 
 impl CaptureIndex {
@@ -555,36 +566,23 @@ impl CaptureIndex {
     pub fn new(pos: &Position, m: Move, threats: Bitboard) -> Self {
         let to = m.to_sq();
         Self {
-            piece: pos.moved_piece(m) as u8,
-            to: to as u8,
-            attacked: (threats & square_bb_pub(to) != 0) as u8,
-            captured: type_of(pos.piece_on(to)) as u8,
+            piece: pos.moved_piece(m),
+            to,
+            attacked: threats & square_bb_pub(to) != 0,
+            captured: type_of(pos.piece_on(to)),
         }
     }
 
     #[inline(always)]
     pub fn entry(self, history: &CapturePieceToHistory) -> &CaptureHistoryEntry {
-        // SAFETY: the fields are only set by `new`: piece is 0-15, square is 0-63, attacked
-        // is 0-1 and type is 0-7 (and all are 0 by default).
-        unsafe {
-            history
-                .get_unchecked(self.piece as usize)
-                .get_unchecked(self.to as usize)
-                .get_unchecked(self.attacked as usize)
-                .get_unchecked(self.captured as usize)
-        }
+        &history[self.piece as usize][self.to as usize][self.attacked as usize]
+            [self.captured as usize]
     }
 
     #[inline(always)]
     pub fn entry_mut(self, history: &mut CapturePieceToHistory) -> &mut CaptureHistoryEntry {
-        // SAFETY: as in `entry`.
-        unsafe {
-            history
-                .get_unchecked_mut(self.piece as usize)
-                .get_unchecked_mut(self.to as usize)
-                .get_unchecked_mut(self.attacked as usize)
-                .get_unchecked_mut(self.captured as usize)
-        }
+        &mut history[self.piece as usize][self.to as usize][self.attacked as usize]
+            [self.captured as usize]
     }
 }
 
@@ -729,53 +727,28 @@ pub type TTMoveHistory = StatsEntry<i16, 8192>;
 // ---------------------------------------------------------------------------
 
 pub fn new_butterfly_history() -> Box<ButterflyHistory> {
-    Box::new([[StatsEntry::new(); UINT_16_HISTORY_SIZE]; COLOR_NB])
+    bytemuck::allocation::zeroed_box()
 }
 
 pub fn new_low_ply_history() -> Box<LowPlyHistory> {
-    Box::new([[StatsEntry::new(); UINT_16_HISTORY_SIZE]; LOW_PLY_HISTORY_SIZE])
+    bytemuck::allocation::zeroed_box()
 }
 
 pub fn new_capture_piece_to_history() -> Box<CapturePieceToHistory> {
-    Box::new([[[[StatsEntry::new(); PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB])
+    bytemuck::allocation::zeroed_box()
 }
 
 pub fn new_piece_to_history() -> Box<PieceToHistory> {
-    // PieceToHistory holds atomic (non-Copy) entries, so it cannot be built with
-    // an array-literal copy initialization. A zeroed allocation is valid because
-    // AtomicI16 with all-zero bytes represents the value 0.
-    // SAFETY: all-zero bytes are a valid PieceToHistory (AtomicI16 entries holding 0); a null result is diverted to
-    // `handle_alloc_error`, and a non-null pointer came from the global allocator with this exact layout, as Box requires.
-    unsafe {
-        let layout = core::alloc::Layout::new::<PieceToHistory>();
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut PieceToHistory;
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Box::from_raw(ptr)
-    }
+    bytemuck::allocation::zeroed_box()
 }
 
 pub fn new_continuation_history() -> Box<ContinuationHistory> {
-    // Built on atomic PieceToHistory; zeroed allocation is valid and also avoids
-    // stack overflow for this large table.
-    // SAFETY: all-zero bytes are a valid ContinuationHistory (AtomicI16 entries holding 0); null is diverted to
-    // `handle_alloc_error`, and the pointer came from the global allocator with this exact layout, as Box requires.
-    unsafe {
-        let layout = core::alloc::Layout::new::<ContinuationHistory>();
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut ContinuationHistory;
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Box::from_raw(ptr)
-    }
+    bytemuck::allocation::zeroed_box()
 }
 
 // Create a single atomic pawn entry (for tests and direct use)
 pub fn new_atomic_pawn_entry() -> Box<AtomicPawnHistoryEntry> {
-    Box::new(core::array::from_fn(|_| {
-        core::array::from_fn(|_| AtomicStatsEntry::new())
-    }))
+    bytemuck::allocation::zeroed_box()
 }
 
 pub fn new_continuation_correction_history() -> ContinuationCorrectionHistoryOwner {

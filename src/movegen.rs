@@ -127,10 +127,7 @@ impl MoveList {
     #[inline(always)]
     pub fn new() -> Self {
         MoveList {
-            // SAFETY: MaybeUninit doesn't require initialization - this is a no-op
-            moves: unsafe {
-                MaybeUninit::<[MaybeUninit<Move>; MOVE_LIST_CAPACITY]>::uninit().assume_init()
-            },
+            moves: [const { MaybeUninit::uninit() }; MOVE_LIST_CAPACITY],
             count: 0,
         }
     }

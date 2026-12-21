@@ -186,7 +186,6 @@ struct PairsData {
     sizeof_block: usize,
     span: usize,
     lowest_sym: *const Sym,
-    btree: *const LR,
     block_length: *const u16,
     block_length_size: u32,
     sparse_index: *const SparseEntry,
@@ -202,12 +201,12 @@ struct PairsData {
     map_idx: [u16; 4],
 }
 
-// SAFETY: PairsData's raw pointers target the read-only file mapping or the `btree_storage`
-// owned by the same TBTable, and move together with it; no thread-affine resource is held.
+// SAFETY: PairsData's raw pointers target the read-only file mapping owned by the same TBTable,
+// and move together with it; no thread-affine resource is held.
 unsafe impl Send for PairsData {}
 // SAFETY: PairsData has no interior mutability. Its raw pointers point into the read-only file
-// mapping owned by the same TBTable or into its own `btree_storage`, and are only written during
-// table setup with exclusive access before OnceLock publication; shared access is read-only.
+// mapping owned by the same TBTable, and are only written during table setup with exclusive
+// access before OnceLock publication; shared access is read-only.
 unsafe impl Sync for PairsData {}
 
 impl Default for PairsData {
@@ -220,7 +219,6 @@ impl Default for PairsData {
             sizeof_block: 0,
             span: 0,
             lowest_sym: ptr::null(),
-            btree: ptr::null(),
             block_length: ptr::null(),
             block_length_size: 0,
             sparse_index: ptr::null(),
@@ -966,7 +964,7 @@ fn decompress_pairs(d: &PairsData, idx: u64) -> i32 {
         // Expand the symbol recursively
         let mut current_sym = sym;
         while d.symlen[current_sym as usize] > 0 {
-            let lr = &*d.btree.add(current_sym as usize);
+            let lr = &d.btree_storage[current_sym as usize];
             let left = lr.get_left();
             if left as usize >= SYM_COUNT {
                 return 0;
@@ -987,7 +985,7 @@ fn decompress_pairs(d: &PairsData, idx: u64) -> i32 {
             }
         }
 
-        let final_lr = &*d.btree.add(current_sym as usize);
+        let final_lr = &d.btree_storage[current_sym as usize];
         final_lr.get_left() as i32
     }
 }
@@ -2044,7 +2042,6 @@ fn set_sizes(d: &mut PairsData, data: *const u8, end: *const u8) -> Option<*cons
     for (node, raw) in d.btree_storage.iter_mut().zip(nodes) {
         node.lr = *raw;
     }
-    d.btree = d.btree_storage.as_ptr();
     // The compression scheme used is "Recursive Pairing", that replaces the most
     // frequent adjacent pair of symbols in the source message by a new symbol,
     // reevaluating the frequencies of all of the symbol pairs with respect to

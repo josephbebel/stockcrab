@@ -286,7 +286,9 @@ pub unsafe fn convert_pieces_to_pbit(squares: __m512i, pieces: __m512i) -> __m51
 pub unsafe fn find_closest(pbit: __m512i) -> u64 {
     let occupied = non_zero(pbit);
     let o = occupied | 0x8181_8181_8181_8181;
-    (o ^ (o - 0x0303_0303_0303_0303)) & occupied
+    // Every occupied bit is set in o, so only bits cleared by the
+    // subtraction can survive. This lets the mask use AND-NOT directly.
+    occupied & !(o - 0x0303_0303_0303_0303)
 }
 
 /// # Safety

@@ -1046,13 +1046,15 @@ impl SearchManager {
 }
 
 impl SearchManager {
-    pub fn clear(&mut self) {
-        self.calls_cnt.store(0, Ordering::Relaxed);
-        self.best_previous_score
-            .store(VALUE_INFINITE, Ordering::Relaxed);
+    pub fn clear(&self) {
+        // These two affect the time taken on the first move of a game:
         self.best_previous_average_score
             .store(VALUE_INFINITE, Ordering::Relaxed);
         *self.previous_time_reduction.write().unwrap() = 0.85;
+
+        self.calls_cnt.store(0, Ordering::Relaxed);
+        self.best_previous_score
+            .store(VALUE_INFINITE, Ordering::Relaxed);
         *self.original_time_adjust.write().unwrap() = -1.0;
         self.tm.write().unwrap().clear();
     }
@@ -1414,12 +1416,6 @@ impl SearchManager {
         }
     }
 }
-
-// Worker moves exclusively between the command thread and its search thread.
-// SAFETY: Assumed, not machine-checked: a Worker is only touched by the thread that owns it,
-// behind the `Mutex<Option<Worker>>` in its Thread; cross-thread observation goes through
-// atomics. Its raw pointers are dereferenced only by that owning thread.
-unsafe impl Send for Worker {}
 
 /// Tablebase configuration
 #[derive(Clone, Debug, Default)]
@@ -1979,8 +1975,12 @@ impl ThreadPool {
         self.numa_config = numa_config;
         self.bound_thread_to_numa_node = bound_thread_to_numa_node;
         self.threads = threads;
-        self.clear();
         if let Some(main_thread) = self.main_thread() {
+            if let Some(ref worker) = *main_thread.worker.lock().unwrap() {
+                if let Some(manager) = worker.manager.as_deref() {
+                    manager.clear();
+                }
+            }
             main_thread.wait_for_search_finished();
         }
         Ok(())
@@ -2009,18 +2009,7 @@ impl ThreadPool {
             if let Some(ref worker) = *main_thread.worker.lock().unwrap() {
                 // Access the manager through the worker
                 if let Some(manager) = worker.manager.as_deref() {
-                    // These two affect the time taken on the first move of a game
-                    manager
-                        .best_previous_average_score
-                        .store(VALUE_INFINITE, Ordering::Relaxed);
-                    *manager.previous_time_reduction.write().unwrap() = 0.85;
-
-                    manager.calls_cnt.store(0, Ordering::Relaxed);
-                    manager
-                        .best_previous_score
-                        .store(VALUE_INFINITE, Ordering::Relaxed);
-                    *manager.original_time_adjust.write().unwrap() = -1.0;
-                    manager.tm.write().unwrap().clear();
+                    manager.clear();
                 }
             }
         }
@@ -2165,7 +2154,7 @@ impl ThreadPool {
                     w.limits = (*limits_clone).clone();
                     w.counters.nodes.store(0, Ordering::Relaxed);
                     w.counters.tb_hits.store(0, Ordering::Relaxed);
-                    w.nmp_min_ply.store(0, Ordering::Relaxed);
+                    w.nmp_min_ply = 0;
                     w.counters.best_move_changes.store(0, Ordering::Relaxed);
                     w.root_depth = 0;
                     w.root_moves = (*root_moves_clone).clone();
